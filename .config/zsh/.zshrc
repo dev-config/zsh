@@ -34,12 +34,16 @@ path=(
   $path                        # 保留并追加系统原始的 PATH
 )
 
+# 功能：注册统一的 zsh 补全脚本目录 (必须在下方 compinit 之前加入 fpath 才会生效)。
+#       目录内的 _atuin、_rg、_fd 等补全文件由 ~/.local/bin/update-zsh-completions
+#       从 mise 安装包/工具生成命令生成；工具升级后重新执行该脚本即可更新。
+fpath=("$HOME/.local/share/zsh/completions" $fpath)
+
 
 ## 🔌 Zinit 插件管理器
-# 此部分负责 Zinit 自身的安装、加载以及核心功能扩展。
-# ▸ 依赖: Zinit 核心功能依赖 `git` 命令。通过 gh-r 安装二进制文件时，
-#         需要 `curl` 以及 `tar` 或 `unzip`。
-#         请确保这些基础命令已安装 (例如: `sudo apt install git curl unzip`)。
+# 此部分负责 Zinit 自身的加载，现在仅用于管理 zsh 插件和个别脚本工具。
+# ▸ 说明: CLI 二进制工具已统一交由 mise 管理 (见 .config/mise/config.toml)，
+#         因此不再需要 zinit-annex 扩展 (gh-r 下载、补丁、rust 构建等能力)。
 
 # 功能：检查 Zinit 是否已安装。如果未安装，则自动从 GitHub 克隆。
 if [[ ! -f $HOME/.local/share/zinit/zinit.git/zinit.zsh ]]; then
@@ -57,29 +61,9 @@ autoload -Uz _zinit
 # 功能：将 Zinit 的补全函数关联到 `zinit` 命令。
 (( ${+_comps} )) && _comps[zinit]=_zinit
 
-# 功能：轻量化加载 Zinit 的核心功能扩展 (Annex)，为 Zinit 赋予更多超能力。
-zinit light zdharma-continuum/zinit-annex-as-monitor  # 提供监控功能
-zinit light zdharma-continuum/zinit-annex-bin-gem-node # 提供二进制、gem、npm 包安装能力
-zinit light zdharma-continuum/zinit-annex-patch-dl   # 提供下载和打补丁能力
-zinit light zdharma-continuum/zinit-annex-rust       # 为 Rust 编写的工具提供更好的支持
-
 
 ## ✨ 核心 Shell 交互体验
 # 此部分的插件主要用于增强日常的命令行交互，提升视觉效果和操作便捷性。
-
-# 🚀 Starship: 兼具美观、速度与信息量的跨平台提示符。
-# ▸ 依赖: 为了完美显示图标，你需要安装并配置一款 Nerd Font 字体。
-# 功能：此 Zinit 命令以“程序”模式从 GitHub Releases 下载 Starship，并使用 `atload` 钩子，
-#       确保在 `starship` 命令可用后，才执行其初始化脚本。
-# 示例: 开箱即用。若需自定义，请编辑 `~/.config/starship.toml` 文件。
-zinit ice as"program" from"gh-r" atload'eval "$(starship init zsh)"'
-zinit light starship/starship
-
-# 📜 history-search-multi-word: 允许多关键词历史搜索。
-# 功能：加载此插件以解决原生 `Ctrl+R` 只能搜索一个连续字符串的问题。
-# 示例: 按 `Ctrl+R` 后输入 `git commit` 即可找到包含这两个词的历史记录。
-zinit ice lucid wait'0'
-zinit light zdharma-continuum/history-search-multi-word
 
 # --- 视觉与辅助功能 ---
 # 🧠 zsh-autosuggestions: 输入命令时，以灰色文字提示历史命令。
@@ -127,11 +111,8 @@ fi
 zinit light zsh-users/zsh-completions
 
 # 🔎 fzf: `fzf-tab` 的核心依赖，一个通用的命令行模糊搜索工具。
-# 功能：此 Zinit 命令以“程序”模式从 GitHub Releases 下载 fzf，并使用 `mv` 和 `pick`
-#       指令处理其打包结构，确保 `fzf` 命令可用。
+# ▸ 说明: fzf 二进制由 mise 管理，fzf-tab 会在补全时自动调用它。
 # 示例: `git branch | fzf | xargs git checkout`（模糊搜索并切换分支）。
-zinit ice as"program" from"gh-r" mv="fzf* -> fzf" pick="fzf"
-zinit light junegunn/fzf
 
 # ⌨️ fzf-tab: 使用 fzf 接管并增强原生的 Tab 补全界面。
 # 功能：加载此插件，提供交互式模糊搜索能力，替代 Zsh 默认的列表式补全。
@@ -155,7 +136,7 @@ zinit snippet OMZP::extract
 zstyle ':fzf-tab:complete:*:*' fzf-preview 'bat --color=always --plain --line-range :50 $realpath'
 
 # ▸ 描述: 前端项目脚本预览器。
-# ▸ 依赖: 需要 jq 命令 (已在“CLI 工具军火库”中通过 Zinit 自动安装)。
+# ▸ 依赖: 需要 jq 命令 (二进制由 mise 管理)。
 # 功能：当补全 npm, yarn, 或 pnpm 的脚本时，使用 jq 解析 package.json，
 #       并在预览窗口中显示该脚本实际执行的命令内容。
 # 示例: 输入 `pnpm run <TAB>` 并高亮 `dev`，预览窗口会显示 `"vite --host"`。
@@ -206,95 +187,35 @@ fi
 
 
 ## 🧰 CLI 工具军火库
-# 此区域通过 Zinit 安装了一系列强大的现代化命令行工具，以提升终端工作效率。
+# 现代化命令行工具 (starship / fzf / atuin / zoxide / jq / lsd / bat / fd / ripgrep /
+# sd / lazygit / delta / hyperfine / doggo) 的二进制文件已统一由 mise 接管，
+# 版本声明见 .config/mise/config.toml 的 [tools] 段。
+# pet 通过 Homebrew 安装。本区域只保留: 需要 shell 集成的工具初始化，以及 mise 管不了的工具。
 
-# 🧠 Atuin: 拥有“魔法记忆”的 Shell 历史记录工具。
-# 功能：此 Zinit 命令使用复杂的专家级安装模式，在安装时自动生成初始化和补全脚本，以获得极致的加载性能。
-# 示例: 按 `Ctrl+R` 启动 TUI 界面，输入 `npm run` 即可搜索所有执行过的 `npm run` 命令。
-zinit ice as"command" from"gh-r" bpick"atuin-*.tar.gz" mv="atuin*/atuin -> atuin" \
-    atclone"./atuin init zsh > init.zsh; ./atuin gen-completions --shell zsh > _atuin" \
-    atpull"%atclone" src="init.zsh"
-zinit light atuinsh/atuin
-
-# ⚡️ Zoxide: AI 赋能的 `cd` 命令。
-# 功能：此 Zinit 命令使用 `atload` 钩子，确保在 `zoxide` 命令可用后，才执行其初始化脚本。
-# 示例: 输入 `z proj` 即可直接跳转到你最常访问的、包含 `proj` 的目录。
-zinit ice as"program" from"gh-r" atload'eval "$(zoxide init zsh)"; unalias zi'
-zinit light ajeetdsouza/zoxide
-
-# 📜 jq: 命令行的 JSON 数据处理器，前端必备。
-# 功能：此 Zinit 命令使用 `mv` 指令来处理 `jq-macos-arm64` 这种带平台信息的命名方式。
-# 示例: `cat package.json | jq '.scripts'` (仅显示 package.json 中的 scripts 对象)。
-zinit ice as"program" from"gh-r" mv"jq-* -> jq"
-zinit light jqlang/jq
-
-# 📁 lsd: `ls` 命令的现代替代品。
+# 🚀 Starship: 兼具美观、速度与信息量的跨平台提示符 (二进制由 mise 管理)。
 # ▸ 依赖: 为了完美显示图标，你需要安装并配置一款 Nerd Font 字体。
-# 功能：此 Zinit 命令使用 `mv="*/lsd -> lsd"` 指令，精确处理其二进制文件被打包在子目录中的情况。
-# 示例: `lsd -l --icon always` (带图标的长列表), `lsd --tree` (树状视图)。
-zinit ice as"program" from"gh-r" mv="*/lsd -> lsd"
-zinit light lsd-rs/lsd
-
-# 📖 bat: 带翅膀的 `cat` 命令。
-# 功能：此 Zinit 命令使用 `mv` 和 `pick` 指令，处理其二进制文件被打包在带版本号的子目录中的情况。
-# 示例: `bat index.js` (自动高亮), `bat -l rs` (指定语言为 Rust)。
-zinit ice as"command" from"gh-r" mv="bat*/bat -> bat" pick="bat"
-zinit light sharkdp/bat
-
-# 🎯 fd: `find` 命令的人性化替代品。
-# 功能：此 Zinit 命令使用 `mv` 和 `pick` 指令，处理其二进制文件被打包在带版本号的子目录中的情况。
-# 示例: `fd 'package.json'` (查找所有 `package.json` 文件), `fd -e md` (查找所有 Markdown 文件)。
-zinit ice as"command" from"gh-r" mv="fd*/fd -> fd" pick="fd"
-zinit light sharkdp/fd
-
-# 📜 ripgrep (rg): `grep` 命令的超高速替代品。
-# 功能：此 Zinit 命令使用复杂的 `mv` 和 `pick` 指令，处理其二进制文件名为 `rg` 且被打包在多层子目录中的特殊情况。
-# 示例: `rg 'useState'` (在当前目录搜索 `useState`), `rg -t ts 'React'` (仅在 TS 文件中搜索 `React`)。
-zinit ice from"gh-r" as"program" mv="ripgrep* -> ripgrep" pick="ripgrep/rg"
-zinit light BurntSushi/ripgrep
-
-# ✍️ sd: 更直观的流式查找与替换工具。
-# 功能：此 Zinit 命令使用 `mv="*/sd -> sd"` 指令，精确处理其二进制文件被打包在子目录中的情况。
-# 示例: `rg old-api | sd 'old-api' 'new-api' > new_file.txt`。
-zinit ice as"program" from"gh-r" mv="*/sd -> sd"
-zinit light chmln/sd
-
-# 🚀 lazygit: Git 的终极终端神器。
-# 功能：此 Zinit 命令使用 `as"program"` 的智能模式进行安装，适用于打包规范的工具。
-# 示例: 在任何 Git 仓库中运行 `lg` (需在别名文件中设置 `alias lg='lazygit'`) 即可启动。
-zinit ice as"program" from"gh-r"
-zinit light jesseduffield/lazygit
-
-# 📊 delta: `git diff` 的高级伴侣。
-# 功能：此 Zinit 命令使用 `mv` 和 `pick` 指令，处理其二进制文件被打包在带版本号的子目录中的情况。
-# 示例: 在 `.gitconfig` 中配置后，`git diff`, `git show` 等命令会自动生效。
-zinit ice as"command" from"gh-r" mv="delta* -> delta" pick="delta/delta"
-zinit light dandavison/delta
-
-# ⏱️ hyperfine: 命令行程序的性能评测专家。
-# 功能：此 `if/else` 结构和 `bpick` 指令用于为不同操作系统精确选择要下载的压缩包，
-#       并通过 `mv` 和 `pick` 处理其复杂的打包结构。
-# 示例: `hyperfine 'fd .md' 'find . -name "*.md"'` (对比 `fd` 和 `find` 的性能)。
-if [[ "$OSTYPE" == darwin* ]]; then
-    zinit ice as"program" from"gh-r" bpick"*apple-darwin*.tar.gz" mv"hyperfine-*/hyperfine -> hyperfine" pick="hyperfine"
-else
-    zinit ice as"program" from"gh-r" bpick"*unknown-linux-gnu*.tar.gz" mv"hyperfine-*/hyperfine -> hyperfine" pick="hyperfine"
+# ▸ 注意: 必须位于 `mise activate` 之后，否则 mise 的 PATH 尚未生效，找不到 starship 命令。
+# 示例: 开箱即用。若需自定义，请编辑 `~/.config/starship.toml` 文件。
+if command -v starship >/dev/null 2>&1; then
+  eval "$(starship init zsh)"
 fi
-zinit light sharkdp/hyperfine
 
-# 🌐 doggo: 现代化的 DNS 查询工具。
-# 功能：此 Zinit 命令使用 `atpull'chmod +x doggo'` 钩子，在安装后强制赋予文件可执行权限。
-# 示例: `digg google.com` (需在别名文件中设置 `alias digg='doggo'`)。
-zinit ice as"program" from"gh-r" mv="*/doggo -> doggo"
-zinit light mr-karan/doggo
+# 🧠 Atuin: 拥有“魔法记忆”的 Shell 历史记录工具 (二进制由 mise 管理)。
+# 功能：执行其初始化脚本，接管 `Ctrl+R` 历史搜索并自动记录命令历史。
+# 示例: 按 `Ctrl+R` 启动 TUI 界面，输入 `npm run` 即可搜索所有执行过的 `npm run` 命令。
+if command -v atuin >/dev/null 2>&1; then
+  eval "$(atuin init zsh)"
+fi
 
-# 📝 pet: 简单的命令行代码片段管理器。
-# 功能：此 Zinit 命令使用 `mv` 指令处理其二进制文件被打包在子目录中的情况。
-# 示例: `pet new` (新增片段), `pet search` (搜索片段)。
-zinit ice as"program" from"gh-r" mv="pet* -> pet"
-zinit light knqyf263/pet
+# ⚡️ Zoxide: 智能的 `cd` 命令 (二进制由 mise 管理)。
+# 功能：执行其初始化脚本，提供 `z` 跳转命令。
+# 示例: 输入 `z proj` 即可直接跳转到你最常访问的、包含 `proj` 的目录。
+if command -v zoxide >/dev/null 2>&1; then
+  eval "$(zoxide init zsh)"; unalias zi
+fi
 
 # 📈 httpstat: 可视化的 `curl` 统计报告。
+# ▸ 说明: 这是 shell 脚本工具，mise 注册表中没有，保留由 Zinit 以 git 方式安装。
 # 功能：此 Zinit 命令使用 `atpull'!git reset --hard'` 钩子，在更新时丢弃本地修改，保持插件纯净。
 # 示例: `httpstat https://google.com`。
 zinit ice as"program" mv="httpstat.sh -> httpstat" pick="httpstat" atpull'!git reset --hard'
