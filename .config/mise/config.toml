@@ -1,39 +1,41 @@
 [tools]
 bun = "latest"
 go = "latest"
-node = ['22', '24', 'lts']
+node = ['24', '22', 'lts']
 python = "latest"
 rust = "latest"
 uv = "latest"
 claude = "latest"
-yarn = ['1','latest']
+yarn = ['latest', '1']
 act = "latest"
 gomigrate = "latest"
-java = ['temurin-17','temurin-21']
-maven = ['latest','3.8']
+java = ['temurin-17', 'temurin-21']
+maven = ['latest', '3.8']
 antigravity-cli = ['latest']
+pnpm = ['latest', '10']
+codex = "latest"
+# opencode = "latest"
+"npm:@earendil-works/pi-coding-agent" = "latest"
+actionlint = "latest"
+air = "latest"
+vercel = "latest"
+swag = "latest"
+qdns = "latest"
+ffmpeg = "latest"
+fastfetch = "latest"
+doggo = "latest"
+terraform = "latest"
 
-"npm:pnpm" = ['10', 'latest']
 "npm:serve" = "latest"
 "npm:npm-check-updates" = "latest"
-"npm:@openai/codex" = "latest"
-# "npm:@google/gemini-cli" = "latest"
-# "npm:@qwen-code/qwen-code" = "latest"
-"npm:opencode-ai" = "latest"
-"npm:maestro-flow" = "latest"
+# "npm:maestro-flow" = "latest"
 "npm:typescript" = "latest"
 "npm:@qoder-ai/qodercli" = "latest"
-"npm:@qodercn-ai/qoderclicn" = "latest"
-"npm:@moonshot-ai/kimi-code" = "latest"
-"npm:@earendil-works/pi-coding-agent" = { version = "latest", trust_policy_excludes = ["@smithy/core@3.33.0", "@smithy/node-http-handler@4.11.0", "@smithy/*"] }
+# "npm:@qodercn-ai/qoderclicn" = "latest"
+# "npm:@moonshot-ai/kimi-code" = "latest"
 "npm:@konbakuyomu/smart-search" = "latest"
 "npm:@larksuite/cli" = "latest"
 "npm:@playwright/cli" = "latest"
-
-# "pipx:cccc-pair" = "latest"
-
-"aqua:rhysd/actionlint" = "latest"
-"aqua:air-verse/air" = "latest"
 
 [tasks.claude]
 run = "mise exec node@lts -- claude"
