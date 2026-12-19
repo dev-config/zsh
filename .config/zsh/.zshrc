@@ -81,18 +81,20 @@ zinit light starship/starship
 zinit ice lucid wait'0'
 zinit light zdharma-continuum/history-search-multi-word
 
-# --- 视觉与辅助功能 (异步加载，提升启动速度) ---
-# 功能：`lucid` 和 `wait'0'` 组合，使 Zinit 在后台异步加载后续插件，从而让 Shell 提示符更快出现。
-zinit ice lucid wait'0'
+# --- 视觉与辅助功能 ---
 # 🧠 zsh-autosuggestions: 输入命令时，以灰色文字提示历史命令。
 # 功能：加载此插件，在你输入命令时，自动在光标后显示最匹配的历史命令建议。
 # 示例: 只需正常输入命令，按 `→` (右箭头) 或 `End` 键即可采纳建议。
+# ⚠️ 必须同步加载 (不要用 wait''turbo 模式)：
+#    该插件在 source 之后的第一次 precmd (_zsh_autosuggest_start) 才绑定建议控件。
+#    若 turbo 延迟加载 (在首个 prompt 之后才 source)，首行的控件尚未绑定，
+#    会导致新开终端后第一次输入没有自动建议，需要按 Ctrl+C 触发下一次 precmd 才恢复。
 zinit light zsh-users/zsh-autosuggestions
 
-zinit ice lucid wait'0'
 # 🎨 fast-syntax-highlighting: 为你输入的命令提供实时语法高亮。
 # 功能：加载此插件，使命令、参数、字符串等显示不同颜色，有效防止语法错误。
 # 示例: 输入 `echo "Hello"`，`echo` 和 `"Hello"` 会有不同颜色。
+# ⚠️ 同步加载，理由同上 (turbo 会导致首行没有语法高亮)；且必须位于 zsh-autosuggestions 之后。
 zinit light zdharma-continuum/fast-syntax-highlighting
 
 zinit ice lucid wait'0'
