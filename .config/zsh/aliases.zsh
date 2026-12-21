@@ -1,109 +1,36 @@
 # ==============================================================================
 #
-#                       ✨ 别名速记手册 (aliases.zsh) ✨
+#                       ✨ 别名加载器 (aliases.zsh) ✨
 #
-#   欢迎来到你的命令快捷方式中心！此文件定义了一系列简短的别名，
-#   旨在将冗长或常用的命令缩减为几个简单的按键，极大地提升你的终端操作效率。
+#   别名的唯一定义处是仓库根目录的 aliases.tsv，zsh 和 PowerShell 各自启动时
+#   加载它。本文件只负责读取这张表，把适用于 zsh 的条目注册为别名。
 #
-#   结构按功能领域划分，方便查找和扩展。
+#   表格式: 名称<TAB>命令<TAB>适用 shell (zsh / pwsh，省略表示两者都用)，
+#   以 # 开头的行和空行会被忽略。
 #
 # ==============================================================================
 
+# 功能：读取 $DEV_CONFIG_ROOT/aliases.tsv，为适用于 zsh 的条目定义别名。
+#       ▸ 用单独的文件描述符 (3<) 读取，不占用标准输入。
+#       ▸ 兼容 CRLF：去掉字段末尾可能存在的 \r。
+#       ▸ scope 为空、all 或 zsh 时定义；等于 pwsh 时跳过 (pwsh 那边自行加载)。
+#       ▸ 用匿名函数封装，读完即释放，不在环境里留下临时函数和变量。
+() {
+  local table="$DEV_CONFIG_ROOT/aliases.tsv"
+  # 仓库根目录未知或表文件不存在时直接返回，不报错
+  [[ -n "$table" && -r "$table" ]] || return 0
 
-# ===================================================================
-# 核心命令替代 (Modern Replacements)
-# ===================================================================
-# 使用更强大、更美观的现代化工具替代系统自带的核心命令。
-
-# 📁 使用 lsd 替代 ls，并默认开启图标显示
-# ▸ 依赖: lsd, Nerd Font 字体
-alias ls='lsd --icon always'       # 基础列表
-alias ll='lsd -l --icon always'    # 长列表格式
-alias la='lsd -a --icon always'    # 显示所有文件 (包括隐藏文件)
-alias lla='lsd -la --icon always'  # 长列表格式 + 显示所有文件
-alias lt='lsd --tree --icon always' # 以树状结构显示
-
-# 📜 使用 ripgrep 替代 grep
-# ▸ 依赖: ripgrep (rg)
-alias grep='rg'
-
-
-# ===================================================================
-# 目录导航与文件操作 (Navigation & File Operations)
-# ===================================================================
-alias ..='cd ..'
-alias ...='cd ../..'
-alias ....='cd ../../..'
-alias .....='cd ../../../..'
-alias c='clear'               # 快速清屏
-
-
-# ===================================================================
-# 📦 前端包管理器 (Package Managers)
-# ===================================================================
-# 命名约定: 第一个字母代表包管理器 (n -> npm, p -> pnpm, y -> yarn)
-
-# --- pnpm ---
-alias pi='pnpm install'
-alias pid='pnpm install --save-dev'
-alias pr='pnpm run'
-alias prd='pnpm run dev'
-alias prb='pnpm run build'
-alias pt='pnpm test'
-alias pa='pnpm add'
-alias pad='pnpm add -D'
-
-# --- yarn ---
-alias yi='yarn install'
-alias yid='yarn install --dev'
-alias yr='yarn run'
-alias yrd='yarn run dev'
-alias yrb='yarn run build'
-alias yt='yarn test'
-alias ya='yarn add'
-alias yad='yarn add -D'
-
-# --- npm ---
-alias ni='npm install'
-alias nid='npm install --save-dev'
-alias nr='npm run'
-alias nrd='npm run dev'
-alias nrb='npm run build'
-alias nt='npm test'
-
-
-# ===================================================================
-# 🌿 Git 工作流 (Git Workflow)
-# ===================================================================
-# --- 常用 Git 操作 ---
-alias gs='git status'           # 查看状态
-alias ga='git add'              # 添加文件到暂存区
-alias gaa='git add .'           # 添加所有变更到暂存区
-alias gc='git commit'           # 提交
-alias gcm='git commit -m'       # 带信息提交
-alias gca='git commit --amend'  # 追加提交
-alias gp='git push'             # 推送
-alias gpl='git pull'            # 拉取
-alias gco='git checkout'        # 切换分支
-alias gb='git branch'           # 分支操作
-alias lg='lazygit'              # 🚀 启动 lazygit TUI 界面
-
-# ===================================================================
-# 🐳 Docker & 容器化
-# ===================================================================
-alias dps='docker ps'
-alias dpsa='docker ps -a'
-alias di='docker images'
-alias dcu='docker-compose up -d'
-alias dcd='docker-compose down'
-# 进入正在运行的容器的 shell (用法: dex <容器名>)
-alias dex='docker exec -it'
-
-
-# ===================================================================
-# 🔌 代理与网络 (Proxy & Networking)
-# ===================================================================
-# --- 代理切换 ---
-alias setproxy='proxy_on'
-alias unsetproxy='proxy_off'
-alias proxy='proxy_status'
+  local name cmd scope
+  while IFS=$'\t' read -r name cmd scope <&3; do
+    # 跳过空行和 # 开头的注释行
+    [[ -z "$name" || "$name" == \#* ]] && continue
+    # 去掉字段末尾可能存在的 \r (Windows 换行符残留)
+    name="${name%$'\r'}"
+    cmd="${cmd%$'\r'}"
+    scope="${scope%$'\r'}"
+    # 只定义适用范围包含 zsh 的条目
+    if [[ -z "$scope" || "$scope" == all || "$scope" == zsh ]]; then
+      alias "$name=$cmd"
+    fi
+  done 3< "$table"
+}

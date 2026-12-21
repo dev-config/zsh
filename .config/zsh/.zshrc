@@ -24,19 +24,19 @@
 typeset -U path PATH fpath FPATH
 
 # 功能：定义命令的搜索路径 (PATH) 及其优先级 (从左到右依次降低)。
+#       系统专属的路径（如 Homebrew）写在 os/<系统>.zsh，本机专属的写在 local.zsh。
 path=(
   $HOME/.local/bin             # 用户通过 pip 等工具本地安装的二进制文件
   $HOME/bin                    # 用户存放个人脚本的目录
-  $HOME/.opencode/bin          # opencode
-  /opt/homebrew/bin            # Homebrew 包管理器路径 (适用于 macOS)
+  $DEV_CONFIG_ROOT/bin         # 本仓库自带的脚本
   /usr/local/bin               # 系统级的本地二进制文件
   $ZPFX/bin                    # Zinit 自身的二进制文件目录
   $path                        # 保留并追加系统原始的 PATH
 )
 
 # 功能：注册统一的 zsh 补全脚本目录 (必须在下方 compinit 之前加入 fpath 才会生效)。
-#       目录内的 _atuin、_rg、_fd 等补全文件由 ~/.local/bin/update-zsh-completions
-#       从 mise 安装包/工具生成命令生成；工具升级后重新执行该脚本即可更新。
+#       目录内的 _atuin、_rg、_fd 等补全文件由仓库的 bin/update-zsh-completions 生成
+#       （它已在 PATH 里，直接运行 update-zsh-completions）；工具升级后重新执行即可更新。
 fpath=("$HOME/.local/share/zsh/completions" $fpath)
 
 
@@ -98,11 +98,13 @@ zinit light MichaelAquilina/zsh-you-should-use
 #         此处的 if/else 逻辑是一个标准的性能优化：它会检查补全缓存文件 (`.zcompdump`) 
 #         是否比系统中的任何补全脚本都要新。只有在您安装了新工具 (从而添加了新的补全脚本) 
 #         之后，它才会完整地重新生成缓存。在其他情况下，它会直接、快速地加载现有缓存。
+# ▸ 说明: ZDOTDIR 链接到仓库，缓存不能写进去，所以补全缓存放在 $XDG_CACHE_HOME/zsh/。
+command mkdir -p "$XDG_CACHE_HOME/zsh"
 autoload -Uz compinit
-if [[ -n "$ZDOTDIR/.zcompdump"(#qN.mh+24) ]]; then
-  compinit -i -C
+if [[ -n "$XDG_CACHE_HOME/zsh/zcompdump"(#qN.mh+24) ]]; then
+  compinit -i -C -d "$XDG_CACHE_HOME/zsh/zcompdump"
 else
-  compinit -i
+  compinit -i -d "$XDG_CACHE_HOME/zsh/zcompdump"
 fi
 
 # 🗂️ zsh-completions: 社区维护的 Zsh 补全脚本集合。
@@ -228,7 +230,9 @@ setopt autocd extended_glob interactive_comments no_beep hist_ignore_all_dups hi
 setopt hist_verify inc_append_history share_history auto_menu
 
 # 功能：配置历史记录文件路径和大小。
-export HISTFILE="$ZDOTDIR/.zsh_history"
+#       ZDOTDIR 链接到仓库，历史不能写进去，所以放在 $XDG_STATE_HOME/zsh/。
+command mkdir -p "$XDG_STATE_HOME/zsh"
+export HISTFILE="$XDG_STATE_HOME/zsh/history"
 export HISTSIZE=100000; export SAVEHIST=100000
 
 
@@ -240,6 +244,21 @@ for file in "$config_files[@]"; do
   [[ -r "$file" ]] && source "$file"
 done
 unset file config_files # 清理临时变量，保持环境干净。
+
+# 功能：按系统加载专属配置 (os/darwin.zsh 或 os/linux.zsh)。
+_dev_config_os=""
+case "$OSTYPE" in
+  darwin*) _dev_config_os=darwin ;;
+  linux*)  _dev_config_os=linux ;;
+esac
+if [[ -n "$_dev_config_os" && -r "$ZDOTDIR/os/$_dev_config_os.zsh" ]]; then
+  source "$ZDOTDIR/os/$_dev_config_os.zsh"
+fi
+unset _dev_config_os
+
+# 功能：加载本机专属配置 local.zsh (不入库，由使用者从 local.zsh.example 复制而来)。
+#       它最后加载，所以可以覆盖前面的任何设置。
+[[ -r "$ZDOTDIR/local.zsh" ]] && source "$ZDOTDIR/local.zsh"
 
 # 功能：加载 `.profile` 文件，以兼容只识别该文件的老旧程序。
 [ -f ~/.profile ] && source ~/.profile
