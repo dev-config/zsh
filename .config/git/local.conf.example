@@ -1,0 +1,10 @@
+# 复制为 local.conf 后生效（install.sh 会自动完成复制）。
+# 该文件放本机专属的 git 配置，不入库；git 会自动忽略不存在的 include。
+
+# 示例：按目录切换身份
+# [includeIf "gitdir:~/code/company/"]
+#     path = ~/.config/git/identity-company.conf
+
+# 示例：开启提交签名
+# [commit]
+#     gpgsign = true
