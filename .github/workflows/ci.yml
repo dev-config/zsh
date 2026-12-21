@@ -1,0 +1,67 @@
+# ==============================================================================
+# CI —— 三层测试
+#
+# 任务 1 static-and-link: 第 1 层静态检查 + 第 2 层隔离链接测试。
+#   ubuntu 需要补装 zsh（macOS 自带）；macOS 需要补装 shellcheck（ubuntu 预装）。
+#   macOS runner 没有 PowerShell，PowerShell 相关检查自动跳过，属正常情况。
+#
+# 任务 2 install: 第 3 层真实安装冒烟（tests/install-scenario.sh）。
+#   安装目标是一个临时 HOME，不会改动 runner 的真实 $HOME；需要联网
+#   （下载 mise / CLI 工具 / zinit 插件），所以超时给到 40 分钟。
+#
+# 两个 runner 镜像都预装 Node 24，无需 actions/setup-node。
+# ==============================================================================
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 同一引用上的新运行取消旧的进行中的运行
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # 第 1 层（静态检查）+ 第 2 层（隔离链接测试）：快速反馈，不联网安装
+  static-and-link:
+    name: static-and-link (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 安装前置工具（ubuntu 补 zsh；macOS 补 shellcheck）
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            sudo apt-get update && sudo apt-get install -y zsh
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            command -v shellcheck >/dev/null 2>&1 || brew install shellcheck
+          fi
+
+      - name: 运行第 1、2 层测试
+        run: node --test tests/static.test.mjs tests/link.test.mjs
+
+  # 第 3 层：真实安装一遍并做冒烟断言（临时 HOME，需要联网，较慢）
+  install:
+    name: install (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 真实安装并冒烟断言（临时 HOME）
+        run: bash tests/install-scenario.sh
