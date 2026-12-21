@@ -13,5 +13,8 @@
 .config/mise/*.lock
 .config/mise/config.local.toml
 
+# 应用自己写入的本机配置
+.config/linearmouse/linearmouse.json
+
 # 系统和编辑器
 .DS_Store

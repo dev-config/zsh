@@ -1,0 +1,23 @@
+{
+  "$schema": "https://schema.linearmouse.app/0.11.4",
+  "schemes": [
+    {
+      "if": {
+        "device": {
+          "category": "mouse"
+        }
+      },
+      "pointer": {
+        "speed": 0.5
+      },
+      "scrolling": {
+        "reverse": {
+          "vertical": true
+        },
+        "speed": {
+          "vertical": 8
+        }
+      }
+    }
+  ]
+}
