@@ -5,11 +5,16 @@
 #   仅在交互式会话里由 profile.ps1 加载：提示符、按键与历史、各 CLI 工具的
 #   初始化都在这里；脚本式的非交互调用（CI、任务计划）不会走到本文件。
 #
-#   加载顺序有讲究，链条是: PSReadLine（按键与历史）-> starship（定义 prompt
-#   函数）-> mise（把当时的 prompt 包一层，用于在提示符显示时切换工具环境）
-#   -> zoxide（保存当前 prompt 到 __zoxide_prompt_old 再包一层）
-#   -> atuin（接管 Ctrl+R 与上方向键）-> greet_user。
-#   每一步都必须排在它要包装的东西之后，顺序颠倒会断链。
+#   加载顺序有讲究，链条是: mise hook-env（只把 mise 管理的工具路径与 mise
+#   配置里的环境变量设好，不碰提示符）-> PSReadLine（按键与历史）-> PSFzf
+#   （fzf 可用时接管 Tab 补全）-> starship（定义 prompt 函数）-> mise activate
+#   （把当时的 prompt 包一层，用于在提示符显示时切换工具环境）-> zoxide
+#   （保存当前 prompt 到 __zoxide_prompt_old 再包一层）-> atuin（接管 Ctrl+R
+#   与上方向键）-> greet_user。
+#   mise 出现两次是刻意的：开头的 hook-env 只负责把工具路径放进 PATH（PSFzf
+#   导入时就要找到 fzf，starship 的初始化也依赖它），完整的 activate 必须排在
+#   starship 之后才能包住它的 prompt。每一步都必须排在它要包装的东西之后，
+#   顺序颠倒会断链。
 #
 #   下面的工具初始化使用 Invoke-Expression 执行「工具自己输出的初始化脚本」，
 #   这是各工具官方文档要求的写法（starship / mise / zoxide / atuin）。
@@ -19,6 +24,26 @@
 # ==============================================================================
 [System.Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingInvokeExpression', '', Justification = '执行各工具官方文档要求的初始化脚本，脚本内容来自工具自身的 init 输出')]
 param()
+
+
+## 〇、让 mise 管理的工具进入 PATH（必须先于一切依赖它们的初始化）
+
+# 功能：先执行一次 mise 的 hook-env，把它管理的工具路径（以及 mise 配置里的
+#       环境变量）设好，但不碰提示符。
+#       ▸ 原因: starship、fzf、zoxide、atuin 都由 mise 安装，新会话里它们不在
+#         PATH 上。PSFzf 在导入时就要求能找到 fzf（找不到会直接抛错），
+#         starship 的初始化又必须排在 mise activate 之前（后者会包装当时的
+#         prompt）。所以先用 hook-env 把 PATH 准备好，完整的 mise activate
+#         放在 starship 之后。
+#       ▸ 代价: 多启动一次 mise（十几毫秒）。没有 mise 时跳过，各工具仍可通过
+#         系统 PATH 上的安装正常初始化。
+if (Get-Command -Name mise -ErrorAction SilentlyContinue) {
+    $devMiseEnv = & mise hook-env -s pwsh
+    if ($LASTEXITCODE -eq 0 -and $devMiseEnv) {
+        ($devMiseEnv | Out-String) | Invoke-Expression
+    }
+    Remove-Variable -Name devMiseEnv -ErrorAction SilentlyContinue
+}
 
 
 ## 一、PSReadLine：按键、历史与内联预测
@@ -58,13 +83,23 @@ if (Get-Module -ListAvailable -Name PSReadLine) {
     # 功能：内联预测用暗灰色，和 zsh-autosuggestions 的观感一致。
     Set-PSReadLineOption -Colors @{ InlinePrediction = 'DarkGray' }
 
-    # 功能：Tab 补全。装了 PSFzf 模块时用 fzf 做模糊补全（对应 zsh 的 fzf-tab）；
-    #       没有则退回 PowerShell 自带的 MenuComplete（列表式补全菜单）。
+    # 功能：Tab 补全。装了 PSFzf 模块且 PATH 上找得到 fzf 时，用 fzf 做模糊
+    #       补全（对应 zsh 的 fzf-tab）；否则退回 PowerShell 自带的
+    #       MenuComplete（列表式补全菜单）。
     #       ▸ 注意: PSFzf 这里只开 TabExpansion，不要让它绑定 Ctrl+R——
     #         反向历史搜索只交给 atuin。
-    if (Get-Module -ListAvailable -Name PSFzf) {
-        Import-Module PSFzf
-        Set-PsFzfOption -TabExpansion
+    #       ▸ 原因: PSFzf 在导入时就要在 PATH 上找到 fzf（模块源码里的
+    #         FindFzf 找不到会直接抛错），所以除了开头的 hook-env，这里导入
+    #         前再确认一次 fzf 可用，导入过程整体套 try/catch 兜底——任何
+    #         一步失败都退回 MenuComplete，不让终端每次启动都报错。
+    if ((Get-Module -ListAvailable -Name PSFzf) -and
+        (Get-Command -Name fzf -ErrorAction SilentlyContinue)) {
+        try {
+            Import-Module PSFzf -ErrorAction Stop
+            Set-PsFzfOption -TabExpansion
+        } catch {
+            Set-PSReadLineKeyHandler -Key Tab -Function MenuComplete
+        }
     } else {
         Set-PSReadLineKeyHandler -Key Tab -Function MenuComplete
     }
