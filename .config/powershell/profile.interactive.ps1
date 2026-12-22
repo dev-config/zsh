@@ -56,7 +56,16 @@ if (Get-Module -ListAvailable -Name PSReadLine) {
     Set-PSReadLineOption -EditMode Emacs
 
     # 功能：基于历史的灰色内联预测。对应 zsh 的 zsh-autosuggestions。
-    Set-PSReadLineOption -PredictionSource History
+    #       ▸ 说明: 内联预测是可选功能。Windows 上当控制台输出不支持虚拟终端
+    #         序列、或输出被重定向时，设置 -PredictionSource 会抛终止性错误，
+    #         把后面的历史容量、starship / mise / zoxide / atuin 等初始化全部
+    #         拖垮。这里用 try/catch 跳过：预测不可用时经 Write-Verbose 记录
+    #         原因（-Verbose 时可见），不让异常继续抛出。
+    try {
+        Set-PSReadLineOption -PredictionSource History
+    } catch {
+        Write-Verbose "内联预测不可用，已跳过: $($_.Exception.Message)"
+    }
 
     # 功能：历史去重、逐条落盘、容量上限。
     #       ▸ 说明: MaximumHistoryCount 是 PowerShell 的内建变量，这里取它
@@ -81,7 +90,13 @@ if (Get-Module -ListAvailable -Name PSReadLine) {
     Set-PSReadLineOption -EnableScreenReaderMode:$false
 
     # 功能：内联预测用暗灰色，和 zsh-autosuggestions 的观感一致。
-    Set-PSReadLineOption -Colors @{ InlinePrediction = 'DarkGray' }
+    #       ▸ 说明: 这个颜色只对内联预测有意义，与上面的 -PredictionSource
+    #         一样包进 try/catch——预测不可用时静默跳过，不让终端报错。
+    try {
+        Set-PSReadLineOption -Colors @{ InlinePrediction = 'DarkGray' }
+    } catch {
+        Write-Verbose "内联预测颜色设置不可用，已跳过: $($_.Exception.Message)"
+    }
 
     # 功能：Tab 补全。装了 PSFzf 模块且 PATH 上找得到 fzf 时，用 fzf 做模糊
     #       补全（对应 zsh 的 fzf-tab）；否则退回 PowerShell 自带的

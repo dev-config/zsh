@@ -46,6 +46,23 @@ function listTextFiles() {
 }
 
 // ---------------------------------------------------------------------------
+// 0. SRC 指向仓库根目录：SRC 算错层级时（历史上取过 tests/ 的上两级），后续
+//    所有 readFileSync 都以 ENOENT 失败且看不出原因；这里直接钉住仓库根的
+//    标志文件，失败信息说明「SRC 应指向仓库根目录」。
+// ---------------------------------------------------------------------------
+
+test('第 1 层：SRC 指向仓库根目录', () => {
+  assert.ok(
+    existsSync(path.join(SRC, 'links.tsv')),
+    `SRC 应指向仓库根目录（${SRC} 下应存在 links.tsv），实际: ${SRC}`,
+  );
+  assert.ok(
+    existsSync(path.join(SRC, 'tests', 'lib.mjs')),
+    `SRC 应指向仓库根目录（${SRC} 下应存在 tests/lib.mjs），实际: ${SRC}`,
+  );
+});
+
+// ---------------------------------------------------------------------------
 // 1. zsh 语法：.zshenv、.config/zsh 下所有 .zsh / .zshrc（含 .example）、
 //    bin/update-zsh-completions 逐个执行 zsh -n
 // ---------------------------------------------------------------------------
@@ -73,11 +90,40 @@ test('第 1 层：zsh 语法检查', (t) => {
 
 // ---------------------------------------------------------------------------
 // 2. bash 语法：install.sh 与 tests/ 下所有 .sh 执行 bash -n
+//
+//    Windows 上 PATH 里的 bash.exe 通常是 C:\Windows\System32\bash.exe——那是
+//    WSL 的启动器，不能用来跑脚本；真正的 bash 由 Git for Windows 提供（GitHub
+//    的 windows runner 预装了 Git）。所以 Windows 上只按默认安装路径找 Git Bash，
+//    找不到就跳过，绝不碰 PATH 上的 bash.exe。
 // ---------------------------------------------------------------------------
 
+// 解析用于语法检查的 bash：
+//   ▸ 非 Windows：返回 'bash'（找不到时返回 null）；
+//   ▸ Windows：依次检查 %ProgramFiles%\Git\bin\bash.exe 与
+//     %ProgramFiles(x86)%\Git\bin\bash.exe（对应环境变量不存在时用默认安装
+//     路径），存在就返回完整路径；都不存在返回 null。
+function resolveBash() {
+  if (process.platform !== 'win32') {
+    return hasCommand('bash') ? 'bash' : null;
+  }
+  const candidates = [
+    path.join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Git', 'bin', 'bash.exe'),
+    path.join(process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)', 'Git', 'bin', 'bash.exe'),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
 test('第 1 层：bash 语法检查', (t) => {
-  if (!hasCommand('bash')) {
-    t.skip('未安装 bash，跳过');
+  const bash = resolveBash();
+  if (bash === null) {
+    t.skip(
+      process.platform === 'win32'
+        ? 'PATH 上的 bash.exe 是 WSL 的启动器，且没有找到 Git Bash，跳过'
+        : '未安装 bash，跳过',
+    );
     return;
   }
   const targets = [
@@ -86,7 +132,7 @@ test('第 1 层：bash 语法检查', (t) => {
   ];
   assert.ok(targets.length >= 2, `应收集到 install.sh 与 tests 下的 .sh，实际: ${targets.join(', ')}`);
   for (const rel of targets) {
-    const r = run('bash', ['-n', path.join(SRC, rel)]);
+    const r = run(bash, ['-n', path.join(SRC, rel)]);
     assert.equal(r.status, 0, `bash -n 语法检查失败: ${rel}\n${r.stderr}`);
   }
 });
@@ -468,7 +514,7 @@ $localBinCount = @(($env:PATH -split [IO.Path]::PathSeparator) | Where-Object { 
   // aliases.tsv、bin/、.config/starship.toml 都以仓库根为基准。
   const profileDirReal = realpathSync(path.join(SRC, '.config', 'powershell'));
   assert.equal(
-    result.devConfigRoot,
+    realpathSync(result.devConfigRoot),
     path.dirname(path.dirname(profileDirReal)),
     'DEV_CONFIG_ROOT 不等于 profile.ps1 所在目录上两级的仓库根目录',
   );
@@ -476,7 +522,7 @@ $localBinCount = @(($env:PATH -split [IO.Path]::PathSeparator) | Where-Object { 
     assert.ok(isFn, `加载后 ${name} 应为函数`);
   }
   assert.equal(
-    result.starshipConfig,
+    realpathSync(result.starshipConfig),
     path.join(repoReal, '.config', 'starship.toml'),
     'STARSHIP_CONFIG 应指向仓库里的 .config/starship.toml',
   );
@@ -490,7 +536,9 @@ $localBinCount = @(($env:PATH -split [IO.Path]::PathSeparator) | Where-Object { 
   // --- 经过软链加载：软链路径访问时 DEV_CONFIG_ROOT 仍应是仓库真实路径 ---
   const linkHome = makeTmp();
   mkdirSync(path.join(linkHome, '.config'), { recursive: true });
-  symlinkSync(path.join(SRC, '.config', 'powershell'), path.join(linkHome, '.config', 'powershell'), 'dir');
+  // junction 类型：Windows 上建目录符号链接需要特权、建 junction 不需要；
+  // 其它平台上类型参数被忽略（就是普通目录软链）。
+  symlinkSync(path.join(SRC, '.config', 'powershell'), path.join(linkHome, '.config', 'powershell'), 'junction');
   const linkScript = `
 $null = . (Join-Path $env:DEV_CONFIG_LINK_DIR 'profile.ps1')
 "$env:DEV_CONFIG_ROOT" | ConvertTo-Json -Compress
@@ -504,8 +552,10 @@ $null = . (Join-Path $env:DEV_CONFIG_LINK_DIR 'profile.ps1')
   });
   assert.equal(r2.status, 0, `pwsh 经软链加载 profile.ps1 失败:\n${r2.stdout}${r2.stderr}`);
   assert.equal(r2.stderr, '', '经软链加载 profile.ps1 不应产生错误输出');
+  // Windows 上 .NET 解析 junction 得到的字符串可能与 Node 规范化的字符串有
+  // 大小写 / 短路径差异，两边都先 realpathSync 再比较（Linux 上恒等）
   assert.equal(
-    JSON.parse(r2.stdout),
+    realpathSync(JSON.parse(r2.stdout)),
     repoReal,
     '经过软链加载时 DEV_CONFIG_ROOT 应仍是仓库的真实路径',
   );
@@ -561,6 +611,40 @@ test('第 1 层：profile.ps1 的交互式判定条件齐全且宿主名准确',
     '-not [Console]::IsOutputRedirected',
   ]) {
     assert.ok(sectionCode.includes(cond), `交互式判定段（六、七之间）的代码里应包含条件: ${cond}`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 8.75 profile.ps1 只在非 Windows 上设置 XDG 目录变量（文本断言，不依赖 pwsh）。
+//     ▸ 原因: mise 在 Windows 上同样读取 XDG_DATA_HOME / XDG_CONFIG_HOME，会
+//       据此改变数据 / 配置目录的位置；安装脚本不带 profile 运行，两边会指向
+//       不同的目录。Windows 上补出这些变量会让加载了 profile 的会话找不到已
+//       安装的工具。四个赋值必须都位于 if (-not $IsWindows) { } 块之内。
+//     ▸ 为什么用文本断言: 该问题只在真实 Windows 的安装冒烟里暴露（Linux /
+//       macOS 上 XDG 默认值恰好就是 mise 的默认目录），行为测试覆盖不到。
+// ---------------------------------------------------------------------------
+
+test('第 1 层：profile.ps1 只在非 Windows 上设置 XDG 目录变量', () => {
+  const text = readFileSync(path.join(SRC, '.config', 'powershell', 'profile.ps1'), 'utf8');
+  // 只看去掉注释行之后的代码：注释里也会出现变量名，只删代码、留注释的
+  // 变异照样要被抓住
+  const code = text
+    .split('\n')
+    .filter((line) => !line.trimStart().startsWith('#'))
+    .join('\n');
+  const guard = 'if (-not $IsWindows) {';
+  const start = code.indexOf(guard);
+  assert.ok(start !== -1, 'profile.ps1 里应存在 if (-not $IsWindows) { 的平台判定');
+  const end = code.indexOf('\n}', start);
+  assert.ok(end !== -1, 'if (-not $IsWindows) { 块应有独立的收尾 }');
+  const block = code.slice(start, end);
+  for (const name of ['XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME']) {
+    const assignment = `$env:${name}`;
+    assert.ok(code.includes(assignment), `profile.ps1 里应存在 ${assignment} 的赋值`);
+    assert.ok(
+      block.includes(assignment),
+      `${assignment} 的赋值应在 if (-not $IsWindows) 块之内（Windows 上不设置 XDG 变量）`,
+    );
   }
 });
 

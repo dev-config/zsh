@@ -37,11 +37,21 @@ $env:DEV_CONFIG_ROOT = Split-Path -Parent (Split-Path -Parent $devProfileItem.Fu
 
 # 功能：遵循 XDG 基本目录规范，与 .zshenv 里的定义保持一致。
 #       已设置的值保留不动，只补默认值。
-if ([string]::IsNullOrEmpty($env:XDG_CONFIG_HOME)) { $env:XDG_CONFIG_HOME = Join-Path $HOME '.config' }
-if ([string]::IsNullOrEmpty($env:XDG_CACHE_HOME)) { $env:XDG_CACHE_HOME = Join-Path $HOME '.cache' }
-if ([string]::IsNullOrEmpty($env:XDG_DATA_HOME)) { $env:XDG_DATA_HOME = Join-Path $HOME '.local/share' }
-# 运行时状态文件（历史等）的目录
-if ([string]::IsNullOrEmpty($env:XDG_STATE_HOME)) { $env:XDG_STATE_HOME = Join-Path $HOME '.local/state' }
+#       ▸ 仅限非 Windows: mise 在 Windows 上同样读取这些变量——数据目录取
+#         XDG_DATA_HOME/mise、配置目录取 XDG_CONFIG_HOME/mise；而安装脚本
+#         不带 profile 运行，mise 按它自己的默认位置把工具装进
+#         %LOCALAPPDATA%\mise。profile 一旦在 Windows 上补出 XDG_DATA_HOME，
+#         加载了 profile 的会话就会改去 ~/.local/share/mise 找工具，与安装
+#         时的目录对不上，出现「is not a mise bin」一类的错误。Linux / macOS
+#         上 XDG 变量的默认值恰好就是 mise 的默认目录，没有这个问题；
+#         Windows 上让 mise 使用它自己的默认位置。
+if (-not $IsWindows) {
+    if ([string]::IsNullOrEmpty($env:XDG_CONFIG_HOME)) { $env:XDG_CONFIG_HOME = Join-Path $HOME '.config' }
+    if ([string]::IsNullOrEmpty($env:XDG_CACHE_HOME)) { $env:XDG_CACHE_HOME = Join-Path $HOME '.cache' }
+    if ([string]::IsNullOrEmpty($env:XDG_DATA_HOME)) { $env:XDG_DATA_HOME = Join-Path $HOME '.local/share' }
+    # 运行时状态文件（历史等）的目录
+    if ([string]::IsNullOrEmpty($env:XDG_STATE_HOME)) { $env:XDG_STATE_HOME = Join-Path $HOME '.local/state' }
+}
 
 
 ## 三、PATH

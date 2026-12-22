@@ -7,10 +7,14 @@
 // mise activate，导入 PSFzf 前必须先找到 fzf）；第 2 条在临时目录里造一套
 // 替身复现真实缺陷现场：starship / fzf 替身不放进初始 PATH，只有 mise
 // 替身的 hook-env 会把 tools-bin 加进 PATH，伪终端里验证完整初始化链条。
+// 第 3 条复现 Windows 输出重定向的缺陷现场：Set-PSReadLineOption
+// -PredictionSource 抛错时交互式配置仍要完整加载（函数替身 + 重定向的
+// pwsh，不需要伪终端）；第 4 条用文本断言钉住 -PredictionSource 位于
+// try 块之内。
 //
 // 用 Node 内置的 node:test 运行；第 2 条需要 pwsh 与伪终端（util-linux 的
 // script），工具缺失时对应测试整体跳过；替身全是 bash 脚本（依赖可执行
-// 权限位），Windows 上跳过。
+// 权限位），Windows 上跳过。第 3、4 条只需要 pwsh（第 4 条不需要）。
 // ==============================================================================
 
 import { test } from 'node:test';
@@ -237,4 +241,120 @@ test('第 1 层：工具不在 PATH 上时交互式配置也能完整初始化',
     'MISE<STARSHIP_PROMPT>',
     `渲染出的提示符应是 MISE<STARSHIP_PROMPT>，实际: ${result.rendered}`,
   );
+});
+
+// ---------------------------------------------------------------------------
+// 3. 回归测试（Windows 输出重定向现场的直接复现）：Set-PSReadLineOption
+//    -PredictionSource 抛出「控制台输出不支持虚拟终端序列 / 被重定向」的
+//    异常时，交互式配置仍必须完整加载。不需要伪终端：PowerShell 里函数的
+//    优先级高于 cmdlet，点号加载之前定义一个同名函数替身，遇到
+//    -PredictionSource 就抛出与 Windows 相同的异常、其余参数原样返回（不调
+//    用真正的 cmdlet）；在 stdin/stdout 被重定向的 pwsh 里点号加载（输出用
+//    变量接住）。再对照一组「不替换 Set-PSReadLineOption」的同样加载——
+//    Linux 上真实 cmdlet 不抛错，Windows 上真实 cmdlet 抛错时由
+//    profile.interactive.ps1 的 try/catch 兜住，两组断言都应成立，证明替身
+//    之外的真实路径没被破坏。
+// ---------------------------------------------------------------------------
+
+// Windows 上输出重定向时 PSReadLine 的原始异常消息（与 CI 日志逐字一致）
+const PREDICTION_ERROR_MESSAGE =
+  "The predictive suggestion feature cannot be enabled because the console output doesn't support virtual terminal processing or it's redirected.";
+
+// 在重定向的 pwsh 里点号加载交互式配置，返回 { r, result }（r 是 run 的结果，
+// result 是探测 JSON）。replacePredictionCmdlet 为真时先定义 Set-PSReadLineOption
+// 函数替身。
+function runInteractiveLoad(replacePredictionCmdlet) {
+  const tmp = makeTmp();
+  const lines = [
+    // greet_user 由 profile.ps1 装载的函数模块定义，这里绕过 profile.ps1 直接
+    // 点号加载交互式配置，替身避免「命令不存在」的错误污染 stderr
+    "function script:greet_user { '（greet_user 替身）' }",
+  ];
+  if (replacePredictionCmdlet) {
+    // 无参数列表的简单函数：所有实参（含 -Name 形式）原样进入 $args，
+    // 不会触发参数绑定校验，也就不会调用真正的 cmdlet
+    lines.push(
+      'function Set-PSReadLineOption {',
+      "    if (@($args) | Where-Object { $_ -like '-PredictionSource*' }) {",
+      `        throw '${psQuote(PREDICTION_ERROR_MESSAGE)}'`,
+      '    }',
+      '}',
+    );
+  }
+  lines.push(
+    '$devLoadError = $null',
+    '$out = $null',
+    'try {',
+    "    $out = . (Join-Path $env:DEV_CONFIG_SRC '.config/powershell/profile.interactive.ps1')",
+    '} catch {',
+    '    $devLoadError = $_.Exception.Message',
+    '}',
+    '@{',
+    '    exception = "$devLoadError"',
+    '    maximumHistoryCount = $MaximumHistoryCount',
+    `    greeted = (@($out) -contains '（greet_user 替身）')`,
+    '} | ConvertTo-Json -Compress',
+  );
+  const r = run('pwsh', ['-NoProfile', '-NonInteractive', '-Command', lines.join('\n')], {
+    cwd: tmp,
+    env: pwshEnv({ ...hermeticEnv(tmp), DEV_CONFIG_SRC: SRC }),
+  });
+  const resultLine = r.stdout
+    .split('\n')
+    .map((l) => l.replace(/\r/g, ''))
+    .find((l) => l.startsWith('{'));
+  return { r, result: resultLine ? JSON.parse(resultLine) : null };
+}
+
+// 断言一次点号加载的全部验收条件：退出码 0、stderr 为空、无异常、
+// MaximumHistoryCount 为 32767（预测设置之后的历史容量设置应已执行）、
+// 末尾的 greet_user 已执行
+function assertInteractiveLoaded(label, { r, result }) {
+  assert.ok(result, `${label}: pwsh 输出里没有 JSON 结果行:\n${r.stdout}${r.stderr}`);
+  assert.equal(r.status, 0, `${label}: 退出码应为 0:\n${r.stdout}${r.stderr}`);
+  assert.equal(r.stderr, '', `${label}: stderr 应为空:\n${r.stderr}`);
+  assert.equal(result.exception, '', `${label}: 点号加载交互式配置不应抛出异常`);
+  assert.equal(
+    result.maximumHistoryCount,
+    32767,
+    `${label}: MaximumHistoryCount 应为 32767（预测设置之后的配置应全部执行），实际: ${result.maximumHistoryCount}`,
+  );
+  assert.equal(result.greeted, true, `${label}: 交互式配置末尾的 greet_user 应已执行`);
+}
+
+test('第 1 层：PredictionSource 抛错时交互式配置仍完整加载', (t) => {
+  if (!hasCommand('pwsh')) {
+    t.skip('未安装 pwsh，跳过');
+    return;
+  }
+  assertInteractiveLoaded(
+    'Set-PSReadLineOption 替身（-PredictionSource 抛 Windows 的异常）',
+    runInteractiveLoad(true),
+  );
+  // 对照组：不替换 Set-PSReadLineOption 的同样加载
+  assertInteractiveLoaded('对照组（真实 Set-PSReadLineOption）', runInteractiveLoad(false));
+});
+
+// ---------------------------------------------------------------------------
+// 4. 文本断言：-PredictionSource History 必须位于 try { 块之内（内联预测
+//    不可用时跳过，而不是抛终止性错误拖垮后面的 starship / mise 等初始化）。
+//    去掉注释行后只看代码，防止只改注释、不动代码的变异通过。
+// ---------------------------------------------------------------------------
+
+test('第 1 层：内联预测设置位于 try 块之内', () => {
+  const text = readFileSync(path.join(SRC, '.config', 'powershell', 'profile.interactive.ps1'), 'utf8');
+  const lines = text.split('\n').filter((line) => !line.trimStart().startsWith('#'));
+  const idx = lines.findIndex((l) => l.includes('Set-PSReadLineOption -PredictionSource History'));
+  assert.ok(idx !== -1, '交互式配置里应存在 Set-PSReadLineOption -PredictionSource History');
+  for (let i = idx - 1; i >= 0; i--) {
+    const prev = lines[i].trim();
+    if (prev === '') continue;
+    assert.equal(
+      prev,
+      'try {',
+      `-PredictionSource History 应紧跟在 try { 之后（预测不可用时被 catch 跳过），实际上一行有效代码是: ${prev}`,
+    );
+    return;
+  }
+  assert.fail('-PredictionSource History 之前找不到任何有效代码行');
 });
