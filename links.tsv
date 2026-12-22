@@ -7,6 +7,7 @@
 .config/zsh	.config/zsh	darwin,linux
 .config/git	.config/git	all
 .config/mise	.config/mise	all
+.config/powershell	.config/powershell	windows
 .config/starship.toml	.config/starship.toml	darwin,linux
 .config/ghostty	.config/ghostty	darwin
 .config/linearmouse	.config/linearmouse	darwin

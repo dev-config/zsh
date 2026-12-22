@@ -8,7 +8,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
@@ -109,9 +109,12 @@ test('第 1 层：PowerShell 语法与 PSScriptAnalyzer 检查', (t) => {
     t.skip('未安装 pwsh，跳过');
     return;
   }
-  const ps1Files = listFiles(SRC).filter((rel) => rel.endsWith('.ps1'));
+  const ps1Files = listFiles(SRC).filter(
+    (rel) => rel.endsWith('.ps1') || rel.endsWith('.ps1.example'),
+  );
 
-  // 语法检查：有 .ps1 文件才需要解析；当前仓库还没有 .ps1 文件时直接通过
+  // 语法检查：收集到的 .ps1 与 .ps1.example（如 local.ps1.example）逐个解析，
+  // 两类后缀都要覆盖；一个都没有时无事可做，直接通过
   if (ps1Files.length > 0) {
     // 文件列表经 JSON 传入（避免任何 shell 引号/转义问题）
     const script = `
@@ -333,6 +336,417 @@ test('第 1 层：pwsh 别名不与内置别名冲突', (t) => {
     [],
     `以下别名与 PowerShell 内置别名冲突: ${conflicts.join(', ')}`,
   );
+});
+
+// ---------------------------------------------------------------------------
+// 8.5 别名表能被 pwsh 加载：干净环境里点号加载 aliases.ps1 后
+//     新增的全局函数集合 == 表里 scope 不是 zsh 的名称
+// ---------------------------------------------------------------------------
+
+// hermeticEnv 会整体替换环境变量；而测试镜像里的 pwsh 没装 libicu，依赖镜像
+// 构建时设置的 DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1（见 tests/Dockerfile）。
+// 这里把父进程（容器）里已设置的该变量透传下去，其余环境保持 hermetic；
+// 宿主机没设置该变量时就不传，对真实环境无副作用。
+function pwshEnv(extraEnv) {
+  const env = { ...extraEnv };
+  if (process.env.DOTNET_SYSTEM_GLOBALIZATION_INVARIANT !== undefined) {
+    env.DOTNET_SYSTEM_GLOBALIZATION_INVARIANT = process.env.DOTNET_SYSTEM_GLOBALIZATION_INVARIANT;
+  }
+  return env;
+}
+
+test('第 1 层：别名表能被 pwsh 正确加载', (t) => {
+  if (!hasCommand('pwsh')) {
+    t.skip('未安装 pwsh，跳过');
+    return;
+  }
+  const expected = readAliases().filter((row) => row.scope !== 'zsh').map((row) => row.name);
+  const tmp = makeTmp();
+  // 仓库位置经环境变量传入，脚本里用 $env:DEV_CONFIG_ROOT，不拼路径
+  const script = `
+$expected = '${JSON.stringify(expected)}' | ConvertFrom-Json
+$samples = '${JSON.stringify(['gs', '..', 'gpush'])}' | ConvertFrom-Json
+$before = @(Get-ChildItem function:) | ForEach-Object { $_.Name }
+# 加载前：这些名称不得是 PowerShell 侧已存在的命令（别名/函数/cmdlet），
+# 否则就是在覆盖内置命令；外部可执行程序（如 /usr/bin/grep）允许被有意覆盖
+$preExisting = @($expected | Where-Object {
+  $null -ne (Get-Command -Name $_ -CommandType Alias, Function, Cmdlet -ErrorAction SilentlyContinue)
+})
+. (Join-Path $env:DEV_CONFIG_ROOT '.config/powershell/aliases.ps1')
+$after = @(Get-ChildItem function:) | ForEach-Object { $_.Name }
+$added = @($after | Where-Object { $before -notcontains $_ })
+$defs = @{}
+foreach ($n in $samples) { $defs[$n] = (Get-Command -Name $n).Definition }
+# zsh 专属名称不得被改动：gc 仍是 Get-Content 的别名；ls 不应变成函数
+$gcDef = (Get-Alias -Name gc -ErrorAction SilentlyContinue).Definition
+$lsIsFunction = $null -ne (Get-Command -Name ls -CommandType Function -ErrorAction SilentlyContinue)
+@{
+  added = $added
+  preExisting = $preExisting
+  defs = $defs
+  gcDefinition = "$gcDef"
+  lsIsFunction = [bool]$lsIsFunction
+} | ConvertTo-Json -Depth 4 -Compress
+`;
+  const r = run('pwsh', ['-NoProfile', '-Command', script], {
+    cwd: tmp,
+    env: pwshEnv({ ...hermeticEnv(tmp), DEV_CONFIG_ROOT: SRC }),
+  });
+  assert.equal(r.status, 0, `pwsh 加载 aliases.ps1 失败:\n${r.stderr}`);
+  const result = JSON.parse(r.stdout);
+  assert.deepEqual(
+    result.added.sort(),
+    [...expected].sort(),
+    'pwsh 实际加载的函数集合与 aliases.tsv（scope 非 zsh 的行）不一致',
+  );
+  assert.deepEqual(
+    result.preExisting,
+    [],
+    `加载前以下名称已是 PowerShell 内置命令: ${result.preExisting.join(', ')}`,
+  );
+  assert.equal(result.gcDefinition, 'Get-Content', '加载后 zsh 专属别名 gc 被改动了');
+  assert.equal(result.lsIsFunction, false, '加载后 zsh 专属名称 ls 被改动了');
+  assert.ok(result.defs.gs.includes('git status'), `gs 的定义应包含 git status: ${result.defs.gs}`);
+  assert.ok(result.defs['..'].includes('cd ..'), `.. 的定义应包含 cd ..: ${result.defs['..']}`);
+  assert.ok(result.defs.gpush.includes('git push'), `gpush 的定义应包含 git push: ${result.defs.gpush}`);
+});
+
+// ---------------------------------------------------------------------------
+// 8.6 profile.ps1 能在 pwsh 里加载：临时 HOME + -NoProfile 点号加载后
+//     环境变量、函数、代理开关全部符合预期；再补一次「经过软链加载」
+// ---------------------------------------------------------------------------
+
+test('第 1 层：profile.ps1 能在 pwsh 里加载', (t) => {
+  if (!hasCommand('pwsh')) {
+    t.skip('未安装 pwsh，跳过');
+    return;
+  }
+  const tmp = makeTmp();
+  const repoReal = realpathSync(SRC);
+  // 仓库位置经环境变量传入，脚本里用 $env:DEV_CONFIG_SRC，不拼路径。
+  // greet_user 等输出用 $null = . 吞掉，保证 stdout 只剩末尾的 JSON。
+  const script = `
+$null = . (Join-Path $env:DEV_CONFIG_SRC '.config/powershell/profile.ps1')
+$fnNames = @('mkcd', 'proxy_on', 'proxy_off', 'proxy_status', 'greet_user', 'myip', 'extract')
+$fns = @{}
+foreach ($n in $fnNames) {
+    $c = Get-Command -Name $n -ErrorAction SilentlyContinue
+    $fns[$n] = ($null -ne $c -and $c.CommandType -eq 'Function')
+}
+$null = proxy_on
+$proxyOnHttpUpper = "$env:HTTP_PROXY"
+$proxyOnHttpLower = "$env:http_proxy"
+$null = proxy_off
+$proxyOffHttpUpper = "$env:HTTP_PROXY"
+$proxyOffHttpLower = "$env:http_proxy"
+$localBin = Join-Path (Join-Path $env:HOME '.local') 'bin'
+$localBinCount = @(($env:PATH -split [IO.Path]::PathSeparator) | Where-Object { $_ -eq $localBin }).Count
+@{
+  devConfigRoot = "$env:DEV_CONFIG_ROOT"
+  functions = $fns
+  starshipConfig = "$env:STARSHIP_CONFIG"
+  proxyOnHttpUpper = $proxyOnHttpUpper
+  proxyOnHttpLower = $proxyOnHttpLower
+  proxyOffHttpUpper = $proxyOffHttpUpper
+  proxyOffHttpLower = $proxyOffHttpLower
+  localBinCount = $localBinCount
+} | ConvertTo-Json -Depth 4 -Compress
+`;
+  const r = run('pwsh', ['-NoProfile', '-NonInteractive', '-Command', script], {
+    cwd: tmp,
+    env: pwshEnv({ ...hermeticEnv(tmp), DEV_CONFIG_SRC: SRC }),
+  });
+  assert.equal(r.status, 0, `pwsh 加载 profile.ps1 失败:\n${r.stdout}${r.stderr}`);
+  assert.equal(r.stderr, '', '加载 profile.ps1 不应产生错误输出');
+  const result = JSON.parse(r.stdout);
+  // DEV_CONFIG_ROOT == 被加载的 profile.ps1 所在目录上两级（realpath 后比较）：
+  // profile.ps1 在 <仓库根>/.config/powershell/ 下，仓库根是其上两级，
+  // aliases.tsv、bin/、.config/starship.toml 都以仓库根为基准。
+  const profileDirReal = realpathSync(path.join(SRC, '.config', 'powershell'));
+  assert.equal(
+    result.devConfigRoot,
+    path.dirname(path.dirname(profileDirReal)),
+    'DEV_CONFIG_ROOT 不等于 profile.ps1 所在目录上两级的仓库根目录',
+  );
+  for (const [name, isFn] of Object.entries(result.functions)) {
+    assert.ok(isFn, `加载后 ${name} 应为函数`);
+  }
+  assert.equal(
+    result.starshipConfig,
+    path.join(repoReal, '.config', 'starship.toml'),
+    'STARSHIP_CONFIG 应指向仓库里的 .config/starship.toml',
+  );
+  assert.equal(result.proxyOnHttpUpper, 'http://127.0.0.1:6152', 'proxy_on 后 HTTP_PROXY 不是默认代理地址');
+  assert.equal(result.proxyOnHttpLower, 'http://127.0.0.1:6152', 'proxy_on 后 http_proxy 不是默认代理地址');
+  assert.equal(result.proxyOffHttpUpper, '', 'proxy_off 后 HTTP_PROXY 未清空');
+  assert.equal(result.proxyOffHttpLower, '', 'proxy_off 后 http_proxy 未清空');
+  const localBin = path.join(tmp, '.local', 'bin');
+  assert.equal(result.localBinCount, 1, `PATH 里 ${localBin} 应恰好出现一次，实际 ${result.localBinCount} 次`);
+
+  // --- 经过软链加载：软链路径访问时 DEV_CONFIG_ROOT 仍应是仓库真实路径 ---
+  const linkHome = makeTmp();
+  mkdirSync(path.join(linkHome, '.config'), { recursive: true });
+  symlinkSync(path.join(SRC, '.config', 'powershell'), path.join(linkHome, '.config', 'powershell'), 'dir');
+  const linkScript = `
+$null = . (Join-Path $env:DEV_CONFIG_LINK_DIR 'profile.ps1')
+"$env:DEV_CONFIG_ROOT" | ConvertTo-Json -Compress
+`;
+  const r2 = run('pwsh', ['-NoProfile', '-NonInteractive', '-Command', linkScript], {
+    cwd: linkHome,
+    env: pwshEnv({
+      ...hermeticEnv(linkHome),
+      DEV_CONFIG_LINK_DIR: path.join(linkHome, '.config', 'powershell'),
+    }),
+  });
+  assert.equal(r2.status, 0, `pwsh 经软链加载 profile.ps1 失败:\n${r2.stdout}${r2.stderr}`);
+  assert.equal(r2.stderr, '', '经软链加载 profile.ps1 不应产生错误输出');
+  assert.equal(
+    JSON.parse(r2.stdout),
+    repoReal,
+    '经过软链加载时 DEV_CONFIG_ROOT 应仍是仓库的真实路径',
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 8.7 profile.ps1 的交互式判定：宿主名单从代码里取出来核对，判定条件必须齐全。
+//     ▸ 宿主名依据: PowerShell/vscode-powershell 的 src/session.ts 以
+//       -HostName 'Visual Studio Code Host' 启动集成终端；不带空格的名字不存在。
+//     ▸ 为什么用文本断言钉住 [Environment]::UserInteractive: 它在 Linux 容器
+//       里恒为真，把它从判定里删掉后行为测试（8.8 / 重定向用例 / 8.9）全都
+//       发现不了，只有这里的文本断言能抓住这类变异。
+// ---------------------------------------------------------------------------
+
+test('第 1 层：profile.ps1 的交互式判定条件齐全且宿主名准确', () => {
+  const text = readFileSync(path.join(SRC, '.config', 'powershell', 'profile.ps1'), 'utf8');
+
+  // 宿主名单从代码里取而不是全文查找：匹配 @(...) -contains $Host.Name 这一段，
+  // 取出括号里所有单引号包住的名字，必须恰好是这两个（顺序也要一致）
+  const hostMatch = text.match(/@\(([^)]*)\)\s*-contains\s+\$Host\.Name/);
+  assert.ok(hostMatch, 'profile.ps1 里应存在 @(…) -contains $Host.Name 的宿主判定');
+  const hosts = [...hostMatch[1].matchAll(/'([^']*)'/g)].map((m) => m[1]);
+  assert.deepEqual(
+    hosts,
+    ['ConsoleHost', 'Visual Studio Code Host'],
+    `宿主名单应恰好是 ConsoleHost 与 Visual Studio Code Host，实际: ${JSON.stringify(hosts)}`,
+  );
+  assert.ok(
+    !text.includes('VisualStudioCode Host'),
+    "profile.ps1 里不应包含不存在的宿主名 'VisualStudioCode Host'",
+  );
+
+  // 取「## 六、」到「## 七、」之间的判定段：四个判定条件缺一不可。
+  // UserInteractive 在 Linux 容器里恒为真，删掉它行为测试发现不了，
+  // 所以连同两个重定向条件一起在这里用文本断言钉住
+  const sectionStart = text.indexOf('## 六、');
+  const sectionEnd = text.indexOf('## 七、');
+  assert.ok(
+    sectionStart !== -1 && sectionEnd !== -1 && sectionStart < sectionEnd,
+    'profile.ps1 里应存在「## 六、」与「## 七、」小节标记',
+  );
+  const section = text.slice(sectionStart, sectionEnd);
+  // 只看去掉注释行之后的代码：第六节的注释正文里也出现了条件名（比如
+  // 「[Environment]::UserInteractive 为真」），若对整段做文本断言，只删代码行、
+  // 留着注释的变异照样能通过，钉不住。保留「去掉行首空白后不以 # 开头」的行。
+  const sectionCode = section
+    .split('\n')
+    .filter((line) => !line.trimStart().startsWith('#'))
+    .join('\n');
+  for (const cond of [
+    '[Environment]::UserInteractive',
+    '-not [Console]::IsInputRedirected',
+    '-not [Console]::IsOutputRedirected',
+  ]) {
+    assert.ok(sectionCode.includes(cond), `交互式判定段（六、七之间）的代码里应包含条件: ${cond}`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 8.8 / 8.8b / 8.9 交互式判定的行为测试。profile.ps1 第六节要求四个条件同时成立
+//     （宿主 / UserInteractive / stdin 未重定向 / stdout 未重定向），按调用
+//     形态拆成三条：
+//       8.8  脚本式 pwsh 调用（-Command，stdin/stdout 都是管道）→ 不走交互式配置；
+//       8.8b stdin 或 stdout 一端重定向（伪终端 + 重定向，需要 script）→ 不走；
+//       8.9  纯伪终端（需要 script）→ 走。
+//     伪终端用 util-linux 的 script 实现；没有 script 时 8.8 仍然可跑，
+//     8.8b 与 8.9 整体跳过。
+// ---------------------------------------------------------------------------
+
+// 探测脚本：点号加载 profile.ps1 后输出一行 GATE_RESULT <json>，报告
+// PSReadLine 是否被加载（= profile.interactive.ps1 是否被加载）、
+// MaximumHistoryCount（交互式配置显式设为 32767，裸 pwsh 默认 4096）以及
+// 欢迎语有没有被执行（profile.interactive.ps1 最后一行 greet_user 会把
+// 「欢迎回来」写进输出；点号加载的全部输出被 $probeOut 接住后在这里检查）。
+// (a)(b) 的内联脚本与 probe.ps1 共用这份内容。
+// 注意顺序：必须在调用 Get-PSReadLineOption 之前先取 Get-Module PSReadLine
+// 的结果——PowerShell 的命令发现会因 Get-PSReadLineOption 自动导入 PSReadLine
+// 模块，顺序颠倒会让加载判定恒为真。
+const gateProbeSource = [
+  "$probeOut = . (Join-Path $env:DEV_CONFIG_SRC '.config/powershell/profile.ps1')",
+  '$psReadLineLoaded = [bool](Get-Module PSReadLine)',
+  "$editMode = try { [string](Get-PSReadLineOption).EditMode } catch { 'n/a' }",
+  '$greeted = ((@($probeOut) | ForEach-Object { [string]$_ }) -join "`n").Contains(\'欢迎回来\')',
+  "Write-Output ('GATE_RESULT ' + (@{ psReadLineLoaded = $psReadLineLoaded; editMode = $editMode; maximumHistoryCount = $MaximumHistoryCount; greeted = $greeted } | ConvertTo-Json -Compress))",
+].join('\n');
+
+// 把探测脚本写进临时目录（容器里仓库 /src 只读挂载，不能往仓库里写）
+function writeProbeScript(tmp) {
+  const probe = path.join(tmp, 'probe.ps1');
+  writeFileSync(probe, gateProbeSource);
+  return probe;
+}
+
+// 从 pwsh 输出里取出 GATE_RESULT 那一行并解析成对象。伪终端输出可能在
+// GATE_RESULT 前面粘上终端转义序列（如 PSReadLine 初始化终端时输出的
+// \x1b[?1h=），所以按「包含」定位、取标记之后的 JSON；\r 也先去掉。
+function parseGateResult(stdout) {
+  const marker = 'GATE_RESULT ';
+  const line = stdout
+    .split('\n')
+    .map((l) => l.replace(/\r/g, ''))
+    .find((l) => l.includes(marker));
+  assert.ok(line, `pwsh 输出里没有 GATE_RESULT 行:\n${stdout}`);
+  return JSON.parse(line.slice(line.indexOf(marker) + marker.length));
+}
+
+test('第 1 层：脚本式 pwsh 调用不加载交互式配置', (t) => {
+  if (!hasCommand('pwsh')) {
+    t.skip('未安装 pwsh，跳过');
+    return;
+  }
+  const tmp = makeTmp();
+  const env = pwshEnv({ ...hermeticEnv(tmp), DEV_CONFIG_SRC: SRC, TERM: 'xterm-256color' });
+
+  // 断言一次脚本式（管道）调用的全部验收条件：退出码 0、stderr 为空、
+  // PSReadLine 未被加载、MaximumHistoryCount 仍是裸 pwsh 的默认 4096、
+  // 欢迎语没被执行也没出现在输出里
+  const assertScriptStyle = (label, r, outputText, gate) => {
+    assert.equal(r.status, 0, `${label}: 退出码应为 0:\n${r.stdout}${r.stderr}`);
+    assert.equal(r.stderr, '', `${label}: stderr 应为空:\n${r.stderr}`);
+    assert.equal(gate.psReadLineLoaded, false, `${label}: PSReadLine 不应被加载`);
+    assert.equal(
+      gate.maximumHistoryCount,
+      4096,
+      `${label}: MaximumHistoryCount 应还是裸 pwsh 的默认值 4096，实际: ${gate.maximumHistoryCount}`,
+    );
+    assert.equal(gate.greeted, false, `${label}: 欢迎语不应被执行`);
+    assert.ok(!outputText.includes('欢迎回来'), `${label}: 输出不应包含欢迎语:\n${outputText}`);
+  };
+
+  // (a) -NonInteractive：stdin/stdout/stderr 都是 run() 的管道
+  const ra = run('pwsh', ['-NoProfile', '-NonInteractive', '-Command', gateProbeSource], {
+    cwd: tmp,
+    env,
+  });
+  assertScriptStyle('(a) pwsh -NonInteractive -Command', ra, ra.stdout, parseGateResult(ra.stdout));
+
+  // (b) 不带 -NonInteractive：VS Code 任务用的形式（stdin 仍是管道）
+  const rb = run('pwsh', ['-NoProfile', '-Command', gateProbeSource], { cwd: tmp, env });
+  assertScriptStyle('(b) pwsh -Command（VS Code 任务）', rb, rb.stdout, parseGateResult(rb.stdout));
+});
+
+test('第 1 层：stdin 或 stdout 一端重定向时不加载交互式配置', (t) => {
+  if (!hasCommand('pwsh')) {
+    t.skip('未安装 pwsh，跳过');
+    return;
+  }
+  // 两种形态都需要伪终端：没有 script 时在测试一开始就跳过
+  if (!hasCommand('script')) {
+    t.skip('未安装 script，无法分配伪终端，跳过');
+    return;
+  }
+  const tmp = makeTmp();
+  const probe = writeProbeScript(tmp);
+  const env = pwshEnv({ ...hermeticEnv(tmp), DEV_CONFIG_SRC: SRC, TERM: 'xterm-256color' });
+
+  // script 自己的 stdin 接 /dev/null，不会因为父进程的管道不关闭而挂住；
+  // timeout 60 提供超时保护。伪终端形态下 pwsh 的 stderr 会被终端合并进
+  // 输出，run() 看到的 stderr 形同空转，所以 pwsh 的 stderr 统一用 2>
+  // 重定向到临时目录下的文件，事后断言文件为空。
+  const ptyRun = (pwshCommand) =>
+    run('bash', ['-c', 'timeout 60 script -qec "$1" /dev/null </dev/null', '-', pwshCommand], {
+      cwd: tmp,
+      env,
+    });
+
+  // 断言一次「伪终端 + 一端重定向」调用的全部验收条件：退出码 0、
+  // pwsh 的 stderr 文件为空、PSReadLine 未被加载、MaximumHistoryCount
+  // 仍是默认 4096、欢迎语没被执行也没出现在输出里
+  const assertRedirectStyle = (label, r, outputText, errFile, gate) => {
+    assert.equal(r.status, 0, `${label}: 退出码应为 0:\n${r.stdout}${r.stderr}`);
+    const errContent = readFileSync(errFile, 'utf8');
+    assert.equal(
+      errContent,
+      '',
+      `${label}: pwsh 的 stderr 文件应为空（stderr 用 2> 收集进文件，伪终端形态下 run 的 stderr 是空转）:\n${errContent}`,
+    );
+    assert.equal(gate.psReadLineLoaded, false, `${label}: PSReadLine 不应被加载`);
+    assert.equal(
+      gate.maximumHistoryCount,
+      4096,
+      `${label}: MaximumHistoryCount 应还是裸 pwsh 的默认值 4096，实际: ${gate.maximumHistoryCount}`,
+    );
+    assert.equal(gate.greeted, false, `${label}: 欢迎语不应被执行`);
+    assert.ok(!outputText.includes('欢迎回来'), `${label}: 输出不应包含欢迎语:\n${outputText}`);
+  };
+
+  // (c) stdout 重定向到文件、stdin 是伪终端；结果从输出文件里读
+  const outFileC = path.join(tmp, 'gate-c-stdout.txt');
+  const errFileC = path.join(tmp, 'gate-c-stderr.txt');
+  const rc = ptyRun(`pwsh -NoProfile -File '${probe}' > '${outFileC}' 2> '${errFileC}'`);
+  const fileOut = readFileSync(outFileC, 'utf8');
+  assertRedirectStyle(
+    '(c) stdout 重定向到文件、stdin 是伪终端',
+    rc,
+    fileOut,
+    errFileC,
+    parseGateResult(fileOut),
+  );
+
+  // (d) stdin 重定向为 /dev/null、stdout 是伪终端；结果从 run 的 stdout 里取
+  const errFileD = path.join(tmp, 'gate-d-stderr.txt');
+  const rd = ptyRun(`pwsh -NoProfile -File '${probe}' < /dev/null 2> '${errFileD}'`);
+  assertRedirectStyle(
+    '(d) stdin 重定向为 /dev/null、stdout 是伪终端',
+    rd,
+    rd.stdout,
+    errFileD,
+    parseGateResult(rd.stdout),
+  );
+});
+
+test('第 1 层：伪终端里的 pwsh 会加载交互式配置', (t) => {
+  if (!hasCommand('pwsh')) {
+    t.skip('未安装 pwsh，跳过');
+    return;
+  }
+  if (!hasCommand('script')) {
+    t.skip('未安装 script，无法分配伪终端，跳过');
+    return;
+  }
+  const tmp = makeTmp();
+  const probe = writeProbeScript(tmp);
+  const env = pwshEnv({ ...hermeticEnv(tmp), DEV_CONFIG_SRC: SRC, TERM: 'xterm-256color' });
+  // stderr 用 2> 收集进临时目录下的文件：伪终端会把 stderr 合并进终端输出，
+  // run() 的 stderr 在这个形态下是空转，只能靠文件断言 pwsh 没有错误输出
+  const errFile = path.join(tmp, 'gate-pty-stderr.txt');
+  const r = run(
+    'bash',
+    ['-c', 'timeout 60 script -qec "$1" /dev/null </dev/null', '-', `pwsh -NoProfile -File '${probe}' 2> '${errFile}'`],
+    { cwd: tmp, env },
+  );
+  assert.equal(r.status, 0, `伪终端里运行 pwsh 失败:\n${r.stdout}${r.stderr}`);
+  const errContent = readFileSync(errFile, 'utf8');
+  assert.equal(errContent, '', `伪终端里 pwsh 的 stderr 文件应为空:\n${errContent}`);
+  const gate = parseGateResult(r.stdout);
+  assert.equal(gate.psReadLineLoaded, true, '伪终端里 PSReadLine 应被加载（交互式配置应生效）');
+  assert.equal(
+    gate.maximumHistoryCount,
+    32767,
+    `MaximumHistoryCount 应为 profile.interactive.ps1 设置的 32767，实际: ${gate.maximumHistoryCount}`,
+  );
+  assert.equal(gate.greeted, true, '欢迎语应被执行（greet_user 的输出应包含欢迎回来）');
+  // 不断言 editMode === 'Emacs'：裸 pwsh 的默认 EditMode 就是 Emacs，
+  // 这条断言没有区分度（删掉交互式配置里的设置它也照样通过）。
 });
 
 // ---------------------------------------------------------------------------
