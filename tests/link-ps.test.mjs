@@ -160,9 +160,11 @@ test('第 2 层：windows 平台按清单建立链接', { skip: SKIP_NO_PWSH }, 
         lstatSync(target).isSymbolicLink(),
         `应为链接（Windows 上 junction 也算）: ${row.dst}`,
       );
+      // Windows 上 junction 目标字符串与 Node 规范化的字符串可能有大小写 /
+      // 8.3 短路径差异，两边都先 realpathSync 再比较（Linux 上恒等）
       assert.equal(
-        stripLinkPrefix(readlinkSync(target)),
-        path.join(realpathSync(repo), row.src),
+        realpathSync(stripLinkPrefix(readlinkSync(target))),
+        realpathSync(path.join(repo, row.src)),
         `链接指向不正确: ${row.dst}`,
       );
     } else {
@@ -262,9 +264,10 @@ test('第 2 层：Windows Terminal 配色片段链接与 -Unlink', { skip: SKIP_
   const r1 = installPs1(repo, home, ARGS);
   assert.equal(r1.status, 0, `安装失败:\n${r1.stdout}${r1.stderr}`);
   assert.ok(lstatSync(fragment).isSymbolicLink(), '配色片段应是链接');
+  // Windows 上两边都先 realpathSync 再比较（Linux 上恒等，见上面测试 1 的说明）
   assert.equal(
-    stripLinkPrefix(readlinkSync(fragment)),
-    path.join(realpathSync(repo), '.config', 'windows-terminal'),
+    realpathSync(stripLinkPrefix(readlinkSync(fragment))),
+    realpathSync(path.join(repo, '.config', 'windows-terminal')),
     '配色片段应指向仓库副本的 .config/windows-terminal',
   );
 

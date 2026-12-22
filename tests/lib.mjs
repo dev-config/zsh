@@ -3,7 +3,7 @@
 //
 // 约定：
 //   - 被测仓库位置由 SRC 给出：容器里仓库只读挂载在 /src（环境变量
-//     DEV_CONFIG_SRC=/src），直接在仓库里运行时取本文件上两级目录。
+//     DEV_CONFIG_SRC=/src），直接在仓库里运行时取本文件的上一级目录。
 //   - install.sh 绝不在真实 $HOME 上运行：所有链接测试先 copyRepo 复制出
 //     仓库副本，再用 installSh（hermetic 环境变量 + --home 指向临时目录）运行。
 //     install.ps1 同样只在仓库副本和临时目录上运行。
@@ -16,19 +16,27 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-// 被测仓库的位置：优先取环境变量 DEV_CONFIG_SRC，没有则取本文件上两级目录，
-// 这样仓库只读挂载在 /src 时和直接在仓库里运行时都能工作。
+// 被测仓库的位置：优先取环境变量 DEV_CONFIG_SRC；没有时取本文件的上一级目录
+// （本文件在 <仓库根>/tests/ 下，上一级就是仓库根）。CI 用的是不带环境变量的
+// node --test，走的正是后一个分支；仓库只读挂载在 /src 时由
+// DEV_CONFIG_SRC=/src 指定，两个场景都能找到仓库根。
 export const SRC = process.env.DEV_CONFIG_SRC
-  || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+  || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-// 在系统临时目录里新建一个唯一目录，返回其绝对路径。
+// 在系统临时目录的真实路径下新建一个唯一目录，返回其绝对路径。
+// ▸ 为什么先 realpathSync: Windows 的 %TEMP% 有时是 8.3 短路径形式（CI 日志里
+//   出现过 C:\Users\RUNNER~1\AppData\Local\Temp\...），Node 的 realpathSync
+//   会把它解析成长路径，而 PowerShell 按传入的原样使用，两边拼出来的路径
+//   字符串对不上。在系统临时目录的真实路径下建目录，可以让 Node 侧与
+//   PowerShell 侧拿到同一串字符；非 Windows 上这是恒等变换。
 export function makeTmp() {
-  return mkdtempSync(path.join(tmpdir(), 'dev-config-test-'));
+  return mkdtempSync(path.join(realpathSync(tmpdir()), 'dev-config-test-'));
 }
 
 // 把被测仓库（包含 .git）完整复制到 dest，返回 dest。测试一律对副本运行 install.sh。
@@ -45,9 +53,11 @@ export function copyRepo(dest) {
 //   1) 从父进程环境里只保留下面白名单里的系统变量（Windows 环境变量名不区分
 //      大小写，白名单按名字的小写形式比较；保留变量原本的大小写拼写）；
 //   2) PATH 沿用父进程的（定位系统工具靠它）；
-//   3) HOME 与 USERPROFILE 指向 home；TEMP 与 TMP 指向 <home>\tmp（目录建出来，
-//      .NET 的 GetTempPath 直接用它的值、不会自己建目录）；LOCALAPPDATA 与
-//      APPDATA 指向 <home> 下的对应位置。
+//   3) HOME 与 USERPROFILE 指向 home。TEMP、TMP、LOCALAPPDATA、APPDATA 刻意
+//      不设在 home 下：pwsh 启动时会往 LOCALAPPDATA 写模块分析缓存，设成 home
+//      下的路径会让「home 目录应保持为空」一类的断言失败——这四个变量由
+//      pwshEnv()（所有 pwsh 调用统一经过的封装）在 win32 上指到
+//      PWSH_STATE_ROOT（系统临时目录下的状态目录）下的子目录（见 pwshEnv）。
 // 其余用户级变量（XDG_*、MISE_*、DEV_CONFIG_* 等）一律不透传，保持 hermetic。
 // 注意：win32 分支只在真实 Windows 上生效；本仓库的测试只在 Linux 容器里跑，
 // 该分支无法在容器里验证。
@@ -83,13 +93,8 @@ export function hermeticEnv(home) {
   }
   // PATH 沿用父进程（process.env 在 Windows 上按不区分大小写取值）
   env.PATH = process.env.PATH ?? '';
-  mkdirSync(path.join(home, 'tmp'), { recursive: true });
   env.HOME = home;
   env.USERPROFILE = home;
-  env.TEMP = path.join(home, 'tmp');
-  env.TMP = path.join(home, 'tmp');
-  env.LOCALAPPDATA = path.join(home, 'AppData', 'Local');
-  env.APPDATA = path.join(home, 'AppData', 'Roaming');
   return env;
 }
 
@@ -126,11 +131,36 @@ export function pwshEnv(extraEnv) {
     env.DOTNET_SYSTEM_GLOBALIZATION_INVARIANT = process.env.DOTNET_SYSTEM_GLOBALIZATION_INVARIANT;
   }
   mkdirSync(PWSH_STATE_ROOT, { recursive: true });
+  if (process.platform === 'win32') {
+    // TEMP / TMP / LOCALAPPDATA / APPDATA 统一指到 PWSH_STATE_ROOT 下的子目录
+    // （hermeticEnv 不再把它们设在 home 下，原因见 hermeticEnv 的注释）。
+    // ▸ 目录要建出来：.NET 的 GetTempPath 直接使用 TEMP/TMP 的值、不会自己
+    //   建目录；pwsh 往 LOCALAPPDATA 写缓存时也假定父目录已存在。
+    env.TEMP = path.join(PWSH_STATE_ROOT, 'temp');
+    env.TMP = path.join(PWSH_STATE_ROOT, 'temp');
+    env.LOCALAPPDATA = path.join(PWSH_STATE_ROOT, 'localappdata');
+    env.APPDATA = path.join(PWSH_STATE_ROOT, 'roaming');
+    mkdirSync(env.TEMP, { recursive: true });
+    mkdirSync(env.LOCALAPPDATA, { recursive: true });
+    mkdirSync(env.APPDATA, { recursive: true });
+  }
   env.XDG_CACHE_HOME = path.join(PWSH_STATE_ROOT, 'cache');
   env.XDG_DATA_HOME = path.join(PWSH_STATE_ROOT, 'data');
   env.DOTNET_CLI_HOME = path.join(PWSH_STATE_ROOT, 'dotnet');
   env.POWERSHELL_UPDATECHECK = 'Off';
   return env;
+}
+
+// 与 install.ps1 的 Get-DevLocalAppData（不带 -Home 时）一致地推出 LocalAppData
+// 的位置，供「管道模式」（不带 -Home 运行 install.ps1）的用例断言配色片段的
+// 落点：
+//   ▸ Windows: 不带 -Home 时 install.ps1 按 $env:LOCALAPPDATA 落点，而 pwshEnv
+//     把它指到 PWSH_STATE_ROOT 下的 localappdata 子目录（见上）；
+//   ▸ 其它平台: LOCALAPPDATA 未设置，install.ps1 回退到 $HOME\AppData\Local。
+export function expectedLocalAppData(home) {
+  return isWindows
+    ? path.join(PWSH_STATE_ROOT, 'localappdata')
+    : path.join(home, 'AppData', 'Local');
 }
 
 // 用 pwsh 运行仓库副本里的 install.ps1：
