@@ -1,0 +1,35 @@
+{
+  "profiles": [
+    { "updates": "{c1491760-c502-57a1-b9bf-696a5f735a34}", "colorScheme": "Monokai Pro Light (dev-config)", "font": { "face": "Maple Mono NF CN", "size": 14 }, "cursorShape": "bar", "opacity": 90, "useAcrylic": true, "padding": "14, 10", "historySize": 100000 },
+    { "updates": "{18527dbf-ff29-5427-83e0-83e4e20f96e1}", "colorScheme": "Monokai Pro Light (dev-config)", "font": { "face": "Maple Mono NF CN", "size": 14 }, "cursorShape": "bar", "opacity": 90, "useAcrylic": true, "padding": "14, 10", "historySize": 100000 },
+    { "updates": "{75061692-1b89-5616-947b-f4686a363623}", "colorScheme": "Monokai Pro Light (dev-config)", "font": { "face": "Maple Mono NF CN", "size": 14 }, "cursorShape": "bar", "opacity": 90, "useAcrylic": true, "padding": "14, 10", "historySize": 100000 },
+    { "updates": "{2595cd9c-8f05-55ff-a1d4-93f3041ca67f}", "colorScheme": "Monokai Pro Light (dev-config)", "font": { "face": "Maple Mono NF CN", "size": 14 }, "cursorShape": "bar", "opacity": 90, "useAcrylic": true, "padding": "14, 10", "historySize": 100000 },
+    { "updates": "{63e31163-583f-5850-9c1e-24e227dd2da9}", "colorScheme": "Monokai Pro Light (dev-config)", "font": { "face": "Maple Mono NF CN", "size": 14 }, "cursorShape": "bar", "opacity": 90, "useAcrylic": true, "padding": "14, 10", "historySize": 100000 },
+    { "updates": "{fe66f4b8-350f-56bb-adb0-c2ce745f6db5}", "colorScheme": "Monokai Pro Light (dev-config)", "font": { "face": "Maple Mono NF CN", "size": 14 }, "cursorShape": "bar", "opacity": 90, "useAcrylic": true, "padding": "14, 10", "historySize": 100000 }
+  ],
+  "schemes": [
+    {
+      "name": "Monokai Pro Light (dev-config)",
+      "background": "#faf4f2",
+      "foreground": "#29242a",
+      "cursorColor": "#706b6e",
+      "selectionBackground": "#bfb9ba",
+      "black": "#faf4f2",
+      "red": "#e14775",
+      "green": "#269d69",
+      "yellow": "#cc7a0a",
+      "blue": "#e16032",
+      "purple": "#7058be",
+      "cyan": "#1c8ca8",
+      "white": "#29242a",
+      "brightBlack": "#a59fa0",
+      "brightRed": "#e14775",
+      "brightGreen": "#269d69",
+      "brightYellow": "#cc7a0a",
+      "brightBlue": "#e16032",
+      "brightPurple": "#7058be",
+      "brightCyan": "#1c8ca8",
+      "brightWhite": "#29242a"
+    }
+  ]
+}

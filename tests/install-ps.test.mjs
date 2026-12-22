@@ -1,0 +1,1069 @@
+// ==============================================================================
+// install-ps.test.mjs —— 第 2 层：install.ps1 的 $PROFILE 接入与本机文件测试
+//
+// 验证 install.ps1 的 profile（$PROFILE 存根接入）、personal（本机文件生成）
+// 与 font（字体安装，经 -FontArchive 用本地包离线跑通校验分支）几步。风格与
+// link-ps.test.mjs 一致：每个测试自己建临时目录、复制仓库副本、
+// 建干净的 home；install.ps1 一律通过 lib.mjs 的 installPs1 / run + ps1Env
+// 运行（hermetic 环境变量 + -Home 指向临时目录），绝不碰真实 $HOME。
+// 有 pwsh 的环境都跑（Linux 测试镜像、Windows CI）；没有 pwsh 时整组跳过。
+//
+// 存根的默认位置是 <home>/Documents/PowerShell/profile.ps1（installPs1 固定
+// 带 -Home；非 Windows 上即使不带 -Home，Get-DevProfilePath 也按 Windows 的
+// 布局取 <HOME>\Documents\PowerShell\profile.ps1——Linux 上
+// $PROFILE.CurrentUserAllHosts 恰是清单里 .config/powershell 行的链接目标，
+// 落到那里会覆盖仓库里的 profile.ps1）。
+// 接入块标记：# >>> dev-config >>> 与 # <<< dev-config <<<。
+// ==============================================================================
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import {
+  appendFileSync,
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import {
+  SRC,
+  makeTmp,
+  copyRepo,
+  installPs1,
+  ps1Env,
+  run,
+  listFiles,
+  hasCommand,
+  isWindows,
+} from './lib.mjs';
+
+// 没有 pwsh 时整组跳过
+const SKIP_NO_PWSH = hasCommand('pwsh') ? false : '未安装 pwsh，跳过';
+// 伪终端需要 util-linux 的 script；没有时交互提问那条测试跳过
+const SKIP_NO_SCRIPT = hasCommand('script') ? false : '未安装 script，无法分配伪终端，跳过';
+const SKIP_PTY = SKIP_NO_PWSH || SKIP_NO_SCRIPT || false;
+// 造测试用 zip 需要 python3（zipfile 模块）
+const SKIP_NO_PYTHON3 = hasCommand('python3') ? false : '未安装 python3，跳过';
+const SKIP_ZIP = SKIP_NO_PWSH || SKIP_NO_PYTHON3;
+// 假 mise 是 bash 脚本（按 shebang 执行），Windows 上跑不了
+const SKIP_FAKE_MISE = SKIP_NO_PWSH || (isWindows ? 'Windows 上跑不了 bash 假 mise，跳过' : false);
+
+// 常用参数：-LinkOnly 覆盖链接、$PROFILE 接入与本机文件生成，不联网不安装
+const ARGS = ['-LinkOnly'];
+
+// 存根的默认位置（installPs1 固定带 -Home）
+function stubPath(home) {
+  return path.join(home, 'Documents', 'PowerShell', 'profile.ps1');
+}
+
+// 接入块标记
+const HOOK_START = '# >>> dev-config >>>';
+const HOOK_END = '# <<< dev-config <<<';
+
+// 模块加载时记录 SRC 的文件列表基线，供「不污染被测仓库」使用
+const SRC_FILES_BEFORE = listFiles(SRC);
+
+// ---------------------------------------------------------------------------
+// 小工具
+// ---------------------------------------------------------------------------
+
+// 建立一套测试现场：临时目录 + 仓库副本 + 干净 home
+function setup() {
+  const tmp = makeTmp();
+  const repo = copyRepo(path.join(tmp, 'repo'));
+  const home = path.join(tmp, 'home');
+  mkdirSync(home);
+  return { tmp, repo, home };
+}
+
+// pwsh 的报错里可能带 ANSI 转义序列，匹配前去掉
+function stripAnsi(s) {
+  return s.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
+}
+
+// 递归收集 root 下名字里带 .bak. 的条目（相对路径）
+function listBakEntries(root) {
+  const out = [];
+  const walk = (cur, rel) => {
+    let entries;
+    try {
+      entries = readdirSync(cur, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const relPath = rel === '' ? entry.name : `${rel}/${entry.name}`;
+      if (entry.name.includes('.bak.')) {
+        out.push(relPath);
+      } else if (entry.isDirectory()) {
+        walk(path.join(cur, entry.name), relPath);
+      }
+    }
+  };
+  walk(root, '');
+  return out.sort();
+}
+
+// 断言身份文件（identity.conf）由给出的姓名和邮箱生成
+function assertIdentity(content, name, email) {
+  assert.equal(
+    content.split('\n')[0],
+    '# 由 install.ps1 生成，不入库',
+    'identity.conf 首行应是生成标记',
+  );
+  assert.ok(content.includes(name), `identity.conf 应包含姓名 ${name}`);
+  assert.ok(content.includes(email), `identity.conf 应包含邮箱 ${email}`);
+}
+
+// ---------------------------------------------------------------------------
+// $PROFILE 接入
+// ---------------------------------------------------------------------------
+
+// 1. 新装：存根被创建，带 BOM，含两个标记和指向仓库 profile 的行
+test('第 2 层：新装时创建带 BOM 的 $PROFILE 存根', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  const r = installPs1(repo, home, ARGS);
+  assert.equal(r.status, 0, `install.ps1 失败:\n${r.stdout}${r.stderr}`);
+
+  const stub = stubPath(home);
+  const bytes = readFileSync(stub);
+  assert.equal(
+    bytes.subarray(0, 3).toString('hex'),
+    'efbbbf',
+    '存根应以 UTF-8 BOM（efbbbf）开头',
+  );
+  const text = bytes.toString('utf8');
+  assert.ok(text.includes(HOOK_START), '存根应包含接入块开始标记');
+  assert.ok(text.includes(HOOK_END), '存根应包含接入块结束标记');
+  assert.ok(
+    text.includes("'.config/powershell/profile.ps1'"),
+    '存根应包含指向仓库 profile.ps1 的单引号路径',
+  );
+  assert.ok(r.stdout.includes('已接入 $PROFILE'), 'stdout 应包含 已接入 $PROFILE');
+  assert.ok(
+    r.stdout.includes('完成。下一步：重新打开 PowerShell 窗口'),
+    '小结应提示重新打开 PowerShell 窗口',
+  );
+});
+
+// 2. 存根可用：点号加载后 DEV_CONFIG_ROOT 指向仓库副本、函数就位、
+//    STARSHIP_CONFIG 指向仓库里的 starship.toml；stderr 为空（点号加载是
+//    脚本式调用，不该走交互式配置、不该有报错）
+test('第 2 层：点号加载存根后配置生效', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  const r1 = installPs1(repo, home, ARGS);
+  assert.equal(r1.status, 0, `install.ps1 失败:\n${r1.stdout}${r1.stderr}`);
+
+  const script = `
+$out = . '${stubPath(home)}'
+@{
+  root = "$env:DEV_CONFIG_ROOT"
+  mkcd = ($null -ne (Get-Command -Name mkcd -CommandType Function -ErrorAction SilentlyContinue))
+  proxyOn = ($null -ne (Get-Command -Name proxy_on -CommandType Function -ErrorAction SilentlyContinue))
+  starship = "$env:STARSHIP_CONFIG"
+} | ConvertTo-Json -Compress
+`;
+  const r2 = run('pwsh', ['-NoProfile', '-Command', script], { cwd: tmp, env: ps1Env(home) });
+  assert.equal(r2.status, 0, `点号加载存根失败:\n${r2.stdout}${r2.stderr}`);
+  assert.equal(r2.stderr, '', '点号加载存根不应产生错误输出');
+  const result = JSON.parse(r2.stdout);
+  const repoReal = realpathSync(repo);
+  assert.equal(result.root, repoReal, 'DEV_CONFIG_ROOT 应等于仓库副本的真实路径');
+  assert.equal(result.mkcd, true, 'mkcd 应为函数');
+  assert.equal(result.proxyOn, true, 'proxy_on 应为函数');
+  assert.equal(
+    result.starship,
+    path.join(repoReal, '.config', 'starship.toml'),
+    'STARSHIP_CONFIG 应指向仓库里的 .config/starship.toml',
+  );
+});
+
+// 3. 幂等：再跑一次，输出「已接入，跳过」，存根里接入块只出现一次
+test('第 2 层：重复安装时 $PROFILE 已接入则跳过', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  const r1 = installPs1(repo, home, ARGS);
+  assert.equal(r1.status, 0, `首次安装失败:\n${r1.stdout}${r1.stderr}`);
+
+  const r2 = installPs1(repo, home, ARGS);
+  assert.equal(r2.status, 0, `重复安装失败:\n${r2.stdout}${r2.stderr}`);
+  assert.ok(r2.stdout.includes('已接入，跳过'), 'stdout 应包含 已接入，跳过');
+  const text = readFileSync(stubPath(home), 'utf8');
+  assert.equal(
+    (text.match(new RegExp(HOOK_START.replace(/[*>]/g, (c) => `\\${c}`), 'g')) ?? []).length,
+    1,
+    '存根里接入块开始标记应只出现一次',
+  );
+});
+
+// 4. 已有 profile（不带 BOM、CRLF）：原内容原样保留在开头，接入块按 CRLF
+//    追加在末尾，并产生一个与原文件逐字节相同的备份
+test('第 2 层：已有 profile 被追加接入块并备份', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  const stub = stubPath(home);
+  mkdirSync(path.dirname(stub), { recursive: true });
+  const original = Buffer.from("$env:MY_MARK = 'mine'\r\nWrite-Output 'user profile'\r\n", 'utf8');
+  writeFileSync(stub, original);
+
+  const r = installPs1(repo, home, ARGS);
+  assert.equal(r.status, 0, `install.ps1 失败:\n${r.stdout}${r.stderr}`);
+
+  const after = readFileSync(stub);
+  assert.notEqual(
+    after.subarray(0, 3).toString('hex'),
+    'efbbbf',
+    '追加后文件仍不应带 BOM',
+  );
+  assert.ok(
+    after.subarray(0, original.length).equals(original),
+    '文件开头字节应与原内容完全相同',
+  );
+  const text = after.toString('utf8');
+  const block = text.slice(text.indexOf(HOOK_START));
+  assert.ok(block.startsWith(HOOK_START), '接入块应存在');
+  assert.ok(text.trimEnd().endsWith(HOOK_END), '接入块应在文件末尾');
+  assert.ok(block.includes('\r\n'), '接入块应使用 CRLF 换行');
+
+  const dir = path.dirname(stub);
+  const baks = readdirSync(dir).filter((n) => /^profile\.ps1\.bak\.\d{8}-\d{6}$/.test(n));
+  assert.equal(baks.length, 1, `应产生恰好一个 profile.ps1.bak.<时间戳> 备份，实际: ${baks.join(', ')}`);
+  assert.ok(
+    readFileSync(path.join(dir, baks[0])).equals(original),
+    '备份应与原文件逐字节相同',
+  );
+});
+
+// 5. -Unlink（新装的情形）：存根文件被删除
+test('第 2 层：-Unlink 删除新装的存根', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  const r1 = installPs1(repo, home, ARGS);
+  assert.equal(r1.status, 0, `安装失败:\n${r1.stdout}${r1.stderr}`);
+  assert.ok(existsSync(stubPath(home)), '安装后存根应存在');
+
+  const r2 = installPs1(repo, home, ['-Unlink']);
+  assert.equal(r2.status, 0, `-Unlink 失败:\n${r2.stdout}${r2.stderr}`);
+  assert.ok(!existsSync(stubPath(home)), '-Unlink 后存根文件应被删除');
+  assert.deepEqual(listBakEntries(home), [], '-Unlink 后不应残留 .bak 条目');
+});
+
+// 6. -Unlink（已有 profile 的情形）：接入前的原始内容逐字节恢复，无 .bak 残留
+test('第 2 层：-Unlink 恢复接入前的 profile', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  const stub = stubPath(home);
+  mkdirSync(path.dirname(stub), { recursive: true });
+  const original = Buffer.from("$env:MY_MARK = 'mine'\r\nWrite-Output 'user profile'\r\n", 'utf8');
+  writeFileSync(stub, original);
+
+  const r1 = installPs1(repo, home, ARGS);
+  assert.equal(r1.status, 0, `安装失败:\n${r1.stdout}${r1.stderr}`);
+
+  const r2 = installPs1(repo, home, ['-Unlink']);
+  assert.equal(r2.status, 0, `-Unlink 失败:\n${r2.stdout}${r2.stderr}`);
+  assert.ok(
+    readFileSync(stub).equals(original),
+    '文件内容应与安装前逐字节相同',
+  );
+  assert.deepEqual(listBakEntries(home), [], '不应残留 .bak 条目');
+});
+
+// 7. -Unlink 遇到没有接入块的 profile：逐字节不变，退出码 0
+test('第 2 层：-Unlink 不动没有接入块的 profile', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  const stub = stubPath(home);
+  mkdirSync(path.dirname(stub), { recursive: true });
+  const original = Buffer.from("$env:ONLY_MINE = 'x'\n", 'utf8');
+  writeFileSync(stub, original);
+
+  const r = installPs1(repo, home, ['-Unlink']);
+  assert.equal(r.status, 0, `-Unlink 失败:\n${r.stdout}${r.stderr}`);
+  assert.ok(readFileSync(stub).equals(original), '文件应逐字节不变');
+});
+
+// 8. 链接不在时加载存根：点号加载失败但只是警告，退出码 0、stderr 含「未找到」
+test('第 2 层：链接不在时加载存根给出警告', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  const r1 = installPs1(repo, home, ARGS);
+  assert.equal(r1.status, 0, `安装失败:\n${r1.stdout}${r1.stderr}`);
+
+  unlinkSync(path.join(home, '.config', 'powershell'));
+  const r2 = run('pwsh', ['-NoProfile', '-Command', `$null = . '${stubPath(home)}'`], {
+    cwd: tmp,
+    env: ps1Env(home),
+  });
+  assert.equal(r2.status, 0, `点号加载存根不应失败:\n${r2.stdout}${r2.stderr}`);
+  // 实测（测试镜像里的 pwsh 7.6.11）：Write-Warning 的警告文本落在 stdout
+  // 而不是 stderr，所以在合并后的输出里断言「未找到」
+  assert.ok(
+    stripAnsi(r2.stdout).includes('未找到') || stripAnsi(r2.stderr).includes('未找到'),
+    `输出应包含警告「未找到」: stdout=${r2.stdout} stderr=${r2.stderr}`,
+  );
+});
+
+// 9. 无法识别编码的 profile：报错退出（码 1），文件逐字节不变
+test('第 2 层：无法识别编码的 profile 报错且不改动', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  const stub = stubPath(home);
+  mkdirSync(path.dirname(stub), { recursive: true });
+  const original = Buffer.from([0xd6, 0xd0, 0x0a]); // GBK 字节，不是合法 UTF-8
+  writeFileSync(stub, original);
+
+  const r = installPs1(repo, home, ARGS);
+  assert.equal(r.status, 1, `应以退出码 1 失败\n${r.stdout}${r.stderr}`);
+  assert.ok(stripAnsi(r.stderr).includes('编码'), `stderr 应包含「编码」: ${stripAnsi(r.stderr)}`);
+  assert.ok(readFileSync(stub).equals(original), '文件应逐字节不变');
+});
+
+// 10. -DryRun：不创建存根与 Documents 目录；已有 profile 时逐字节不变、无备份
+test('第 2 层：-DryRun 不改动 $PROFILE', { skip: SKIP_NO_PWSH }, () => {
+  // (a) 全新 home：什么都不创建
+  {
+    const { tmp, repo, home } = setup();
+    const r = installPs1(repo, home, [...ARGS, '-DryRun']);
+    assert.equal(r.status, 0, `-DryRun 失败:\n${r.stdout}${r.stderr}`);
+    assert.deepEqual(readdirSync(home), [], 'home 目录应保持为空（不创建 Documents）');
+    const planLine = r.stdout
+      .split('\n')
+      .find((l) => l.startsWith('[dry-run]') && l.includes(stubPath(home)));
+    assert.ok(planLine, `stdout 应有包含存根路径的 [dry-run] 行:\n${r.stdout}`);
+  }
+  // (b) 已有 profile：逐字节不变，不产生备份
+  {
+    const { tmp, repo, home } = setup();
+    const stub = stubPath(home);
+    mkdirSync(path.dirname(stub), { recursive: true });
+    const original = Buffer.from("Write-Output 'mine'\r\n", 'utf8');
+    writeFileSync(stub, original);
+    const r = installPs1(repo, home, [...ARGS, '-DryRun']);
+    assert.equal(r.status, 0, `-DryRun 失败:\n${r.stdout}${r.stderr}`);
+    assert.ok(readFileSync(stub).equals(original), '文件应逐字节不变');
+    assert.deepEqual(listBakEntries(path.dirname(stub)), [], '不应产生备份');
+  }
+});
+
+// 11. -ProfilePath 指定自定义路径时存根写在那里
+test('第 2 层：-ProfilePath 指定存根位置', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  const custom = path.join(tmp, 'custom-profile.ps1');
+  const r = installPs1(repo, home, [...ARGS, '-ProfilePath', custom]);
+  assert.equal(r.status, 0, `install.ps1 失败:\n${r.stdout}${r.stderr}`);
+  assert.ok(existsSync(custom), '存根应写在 -ProfilePath 指定的路径');
+  const text = readFileSync(custom, 'utf8');
+  assert.ok(text.includes(HOOK_START), '自定义存根应包含接入块');
+  assert.ok(!existsSync(stubPath(home)), '默认位置不应出现存根');
+});
+
+// 12. -Skip profile：不创建存根，其它照常
+test('第 2 层：-Skip profile 跳过存根创建', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  const r = installPs1(repo, home, [...ARGS, '-Skip', 'profile']);
+  assert.equal(r.status, 0, `install.ps1 失败:\n${r.stdout}${r.stderr}`);
+  assert.ok(!existsSync(stubPath(home)), '不应创建存根');
+  assert.ok(
+    lstatSync(path.join(home, '.config', 'git')).isSymbolicLink(),
+    '.config/git 的链接应照常建立',
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 本机文件生成（步骤 personal）
+// ---------------------------------------------------------------------------
+
+// 13. 提供身份环境变量：四个文件按预期生成（Windows 上不生成 local.zsh）
+test('第 2 层：生成本机专属文件', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  const r = installPs1(
+    repo,
+    home,
+    ARGS,
+    { DEV_CONFIG_GIT_NAME: 'name1', DEV_CONFIG_GIT_EMAIL: 'addr.example.invalid' },
+  );
+  assert.equal(r.status, 0, `install.ps1 失败:\n${r.stdout}${r.stderr}`);
+
+  // os.conf：恰好两行、LF、不带 BOM
+  const osConf = path.join(home, '.config', 'git', 'os.conf');
+  const osBytes = readFileSync(osConf);
+  assert.equal(
+    osBytes.toString('utf8'),
+    '[include]\n\tpath = ~/.config/git/os/windows.conf\n',
+    'os.conf 内容不符合预期',
+  );
+  assert.notEqual(osBytes[0], 0xef, 'os.conf 不应带 BOM');
+
+  assertIdentity(readFileSync(path.join(home, '.config', 'git', 'identity.conf'), 'utf8'), 'name1', 'addr.example.invalid');
+  assert.ok(existsSync(path.join(home, '.config', 'git', 'local.conf')), '应生成 local.conf');
+  assert.ok(existsSync(path.join(home, '.config', 'powershell', 'local.ps1')), '应生成 local.ps1');
+  assert.ok(
+    !existsSync(path.join(home, '.config', 'zsh', 'local.zsh')),
+    'Windows 上不应生成 local.zsh',
+  );
+  assert.ok(r.stdout.includes('  生成: '), '小结里应有 生成: 行');
+});
+
+// 14. git 能读到这套配置（core.autocrlf / user.name / init.defaultBranch）
+test('第 2 层：git 能读到安装的配置', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  const r = installPs1(
+    repo,
+    home,
+    ARGS,
+    { DEV_CONFIG_GIT_NAME: 'name1', DEV_CONFIG_GIT_EMAIL: 'addr.example.invalid' },
+  );
+  assert.equal(r.status, 0, `install.ps1 失败:\n${r.stdout}${r.stderr}`);
+
+  const gitRepo = path.join(tmp, 'gitrepo');
+  mkdirSync(gitRepo);
+  const init = run('git', ['init'], { cwd: gitRepo, env: ps1Env(home) });
+  assert.equal(init.status, 0, `git init 失败:\n${init.stderr}`);
+
+  const expectations = [
+    ['core.autocrlf', 'true'],
+    ['user.name', 'name1'],
+    ['init.defaultBranch', 'main'],
+  ];
+  for (const [key, expected] of expectations) {
+    const rr = run('git', ['config', key], { cwd: gitRepo, env: ps1Env(home) });
+    assert.equal(rr.status, 0, `git config ${key} 读取失败:\n${rr.stderr}`);
+    assert.equal(rr.stdout.trim(), expected, `git config ${key} 应为 ${expected}`);
+  }
+});
+
+// 15. 没有提供身份且带 -Yes：不提问、不卡住，identity.conf 是注释掉的空行
+test('第 2 层：-Yes 时 identity.conf 是注释掉的空行', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  const r = installPs1(repo, home, [...ARGS, '-Yes']);
+  assert.equal(r.status, 0, `install.ps1 失败:\n${r.stdout}${r.stderr}`);
+  const content = readFileSync(path.join(home, '.config', 'git', 'identity.conf'), 'utf8');
+  assert.ok(content.includes('#\tname ='), 'identity.conf 应包含 #<TAB>name =');
+  assert.ok(content.includes('#\temail ='), 'identity.conf 应包含 #<TAB>email =');
+});
+
+// 16. git 全局配置里已有身份：identity.conf 用 git 里的值
+test('第 2 层：identity.conf 取 git 全局配置的身份', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  writeFileSync(
+    path.join(home, '.gitconfig'),
+    '[user]\n\tname = gitname\n\temail = gitaddr.example.invalid\n',
+    'utf8',
+  );
+  const r = installPs1(repo, home, [...ARGS, '-Yes']);
+  assert.equal(r.status, 0, `install.ps1 失败:\n${r.stdout}${r.stderr}`);
+  assertIdentity(
+    readFileSync(path.join(home, '.config', 'git', 'identity.conf'), 'utf8'),
+    'gitname',
+    'gitaddr.example.invalid',
+  );
+});
+
+// 17. 已存在的文件被保留：local.ps1 与 identity.conf 逐字节不变
+test('第 2 层：已存在的本机文件被保留', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  // 第一遍安装建出链接；此时 .config/powershell 与 .config/git 已是链接，
+  // 预先写入的文件落在仓库副本里（与真实安装一致）
+  const r1 = installPs1(repo, home, ARGS);
+  assert.equal(r1.status, 0, `首次安装失败:\n${r1.stdout}${r1.stderr}`);
+
+  const localPs1 = path.join(home, '.config', 'powershell', 'local.ps1');
+  const identity = path.join(home, '.config', 'git', 'identity.conf');
+  const customPs1 = Buffer.from('# my custom local.ps1\n', 'utf8');
+  const customIdentity = Buffer.from('[user]\n\tname = myname\n', 'utf8');
+  writeFileSync(localPs1, customPs1);
+  writeFileSync(identity, customIdentity);
+
+  const r2 = installPs1(repo, home, ARGS);
+  assert.equal(r2.status, 0, `重复安装失败:\n${r2.stdout}${r2.stderr}`);
+  assert.ok(r2.stdout.includes('已存在，保留'), 'stdout 应包含 已存在，保留');
+  assert.ok(readFileSync(localPs1).equals(customPs1), 'local.ps1 应逐字节不变');
+  assert.ok(readFileSync(identity).equals(customIdentity), 'identity.conf 应逐字节不变');
+});
+
+// 18. 交互提问（伪终端）：没有环境变量、没有 .gitconfig、不带 -Yes 时，
+//     从伪终端依次读入姓名与邮箱
+test('第 2 层：交互式提问取得 git 身份', { skip: SKIP_PTY }, () => {
+  const { tmp, repo, home } = setup();
+  const cmd = `pwsh -NoProfile -File '${path.join(repo, 'install.ps1')}' -Home '${home}' ${ARGS.join(' ')}`;
+  const r = run(
+    'bash',
+    ['-c', 'printf \'name2\\naddr.example.invalid\\n\' | timeout 60 script -qec "$1" /dev/null', '-', cmd],
+    { cwd: tmp, env: ps1Env(home, { TERM: 'xterm-256color' }) },
+  );
+  assert.equal(r.status, 0, `伪终端安装失败:\n${r.stdout}${r.stderr}`);
+  assertIdentity(
+    readFileSync(path.join(home, '.config', 'git', 'identity.conf'), 'utf8'),
+    'name2',
+    'addr.example.invalid',
+  );
+});
+
+// 19. -Skip personal：本机文件一个都不生成，链接和存根照常
+test('第 2 层：-Skip personal 跳过本机文件生成', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  const r = installPs1(repo, home, [...ARGS, '-Skip', 'personal']);
+  assert.equal(r.status, 0, `install.ps1 失败:\n${r.stdout}${r.stderr}`);
+  for (const rel of [
+    path.join('.config', 'powershell', 'local.ps1'),
+    path.join('.config', 'git', 'local.conf'),
+    path.join('.config', 'git', 'os.conf'),
+    path.join('.config', 'git', 'identity.conf'),
+  ]) {
+    assert.ok(!existsSync(path.join(home, rel)), `不应生成 ${rel}`);
+  }
+  assert.ok(
+    lstatSync(path.join(home, '.config', 'git')).isSymbolicLink(),
+    '.config/git 的链接应照常建立',
+  );
+  assert.ok(existsSync(stubPath(home)), '$PROFILE 存根应照常创建');
+});
+
+// 20. -DryRun：home 保持为空，打印写入与复制计划
+test('第 2 层：本机文件 -DryRun 不改动任何东西', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  const r = installPs1(repo, home, [...ARGS, '-DryRun']);
+  assert.equal(r.status, 0, `-DryRun 失败:\n${r.stdout}${r.stderr}`);
+  assert.deepEqual(readdirSync(home), [], 'home 目录应保持为空');
+  assert.ok(r.stdout.includes('[dry-run] 写入'), 'stdout 应有 [dry-run] 写入 行');
+  assert.ok(r.stdout.includes('[dry-run] cp '), 'stdout 应有 [dry-run] cp 行');
+});
+
+// 21. -Unlink -DryRun 不动 $PROFILE 接入：存根逐字节不变、链接保留，
+//     打印移除接入块的计划；之后真正 -Unlink 把存根删除
+test('第 2 层：-Unlink -DryRun 不动 $PROFILE 接入', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  const r1 = installPs1(repo, home, ARGS);
+  assert.equal(r1.status, 0, `安装失败:\n${r1.stdout}${r1.stderr}`);
+  const stub = stubPath(home);
+  const before = readFileSync(stub);
+
+  const r2 = installPs1(repo, home, ['-Unlink', '-DryRun']);
+  assert.equal(r2.status, 0, `-Unlink -DryRun 失败:\n${r2.stdout}${r2.stderr}`);
+  assert.ok(readFileSync(stub).equals(before), '存根应逐字节不变');
+  assert.ok(
+    lstatSync(path.join(home, '.config', 'git')).isSymbolicLink(),
+    '.config/git 应仍是链接',
+  );
+  const planLine = r2.stdout
+    .split('\n')
+    .find((l) => l.startsWith('[dry-run] 从 "') && l.includes(stub));
+  assert.ok(planLine, `stdout 应有以 [dry-run] 从 " 开头且含存根路径的行:\n${r2.stdout}`);
+
+  const r3 = installPs1(repo, home, ['-Unlink']);
+  assert.equal(r3.status, 0, `-Unlink 失败:\n${r3.stdout}${r3.stderr}`);
+  assert.ok(!existsSync(stub), '真正 -Unlink 后存根应被删除');
+});
+
+// 22. os.conf 内容已一致时不重写：第二次安装输出「已存在且内容一致，跳过」，
+//     且不再出现 已生成: ...os.conf 的行
+test('第 2 层：os.conf 内容一致时不重写', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  const identity = { DEV_CONFIG_GIT_NAME: 'name1', DEV_CONFIG_GIT_EMAIL: 'addr.example.invalid' };
+  const r1 = installPs1(repo, home, ARGS, identity);
+  assert.equal(r1.status, 0, `首次安装失败:\n${r1.stdout}${r1.stderr}`);
+  const r2 = installPs1(repo, home, ARGS, identity);
+  assert.equal(r2.status, 0, `重复安装失败:\n${r2.stdout}${r2.stderr}`);
+  assert.ok(
+    r2.stdout.includes('已存在且内容一致，跳过'),
+    `stdout 应包含 已存在且内容一致，跳过:\n${r2.stdout}`,
+  );
+  assert.ok(
+    !r2.stdout.split('\n').some((l) => l.includes('已生成:') && l.includes('os.conf')),
+    `第二次安装不应有 已生成: ...os.conf 的行:\n${r2.stdout}`,
+  );
+});
+
+// 23. 警告走 stderr：清单里没有适用于 windows 的 .config/powershell 时，
+//     「跳过 $PROFILE 接入」的警告只出现在 stderr；存根不创建，其它链接照常
+test('第 2 层：警告走 stderr', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  const linksPath = path.join(repo, 'links.tsv');
+  const raw = readFileSync(linksPath, 'utf8');
+  const modified = raw.replace(
+    /^\.config\/powershell\t\.config\/powershell\twindows$/m,
+    '.config/powershell\t.config/powershell\tlinux',
+  );
+  assert.notEqual(modified, raw, '应成功改写 links.tsv 里 .config/powershell 的平台列');
+  writeFileSync(linksPath, modified);
+
+  // personal 跳过：否则本机文件生成会在 .config/powershell 下创建真实目录，
+  // 干扰「不应建链」的断言
+  const r = installPs1(repo, home, ['-LinkOnly', '-Skip', 'personal']);
+  assert.equal(r.status, 0, `安装失败:\n${r.stdout}${r.stderr}`);
+  assert.ok(
+    stripAnsi(r.stderr).includes('跳过 $PROFILE 接入'),
+    `stderr 应包含 跳过 $PROFILE 接入: ${stripAnsi(r.stderr)}`,
+  );
+  assert.ok(
+    !r.stdout.includes('跳过 $PROFILE 接入'),
+    `stdout 不应包含这串文字（警告应走 stderr）:\n${r.stdout}`,
+  );
+  assert.ok(!existsSync(stubPath(home)), '不应创建存根');
+  assert.ok(
+    lstatSync(path.join(home, '.config', 'git')).isSymbolicLink(),
+    '.config/git 的链接应照常建立',
+  );
+  assert.ok(
+    lstatSync(path.join(home, '.config', 'mise')).isSymbolicLink(),
+    '.config/mise 的链接应照常建立',
+  );
+  assert.ok(
+    !existsSync(path.join(home, '.config', 'powershell')),
+    '不再适用于 windows 的行不应建链',
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 管道模式（irm <url>/install.ps1 | iex）
+//
+// 构造一个本地 git 仓库当「远端」（仓库副本去掉 .git 后复制，git init/commit
+// 的作者信息用假值），再用两种方式触发引导分支：
+//   ▸ 真 iex：pwsh -Command 里 Invoke-Expression 执行 install.ps1 的脚本文本，
+//     此时 $PSCommandPath 为空，走的是与 irm | iex 完全相同的执行路径；
+//   ▸ 单独保存的脚本：把 install.ps1 复制到旁边没有 links.tsv 的目录里用
+//     -File 运行（iex 无法传参，-DryRun 之类只能这样覆盖）。
+// 全程在仓库副本之外的临时目录里运行，绝不碰真实 $HOME。
+// 注：本测试环境（Linux 容器 / ubuntu runner）里子进程 install.ps1 不带
+// -Home，Get-DevProfilePath 按 Windows 布局取 <HOME>\Documents\PowerShell\
+// profile.ps1（真实 Windows 上同位置，行为一致）；仓库克隆自己的
+// profile.ps1 不会被覆盖。
+// ---------------------------------------------------------------------------
+
+// 建一个本地 git 仓库当「远端」：仓库副本去掉 .git 复制后 init + commit
+function makeRemoteRepo(home, repo) {
+  const remote = path.join(path.dirname(repo), 'remote');
+  cpSync(repo, remote, { recursive: true, filter: (src) => path.basename(src) !== '.git' });
+  const steps = [
+    ['init'],
+    ['add', '-A'],
+    ['-c', 'user.name=smoke', '-c', 'user.email=addr.example.invalid', 'commit', '-m', 'init'],
+  ];
+  for (const args of steps) {
+    const r = run('git', args, { cwd: remote, env: ps1Env(home) });
+    assert.equal(r.status, 0, `git ${args.join(' ')} 失败:\n${r.stdout}${r.stderr}`);
+  }
+  return remote;
+}
+
+// 建立一套管道模式测试现场：临时目录 + 仓库副本 + 干净 home + 本地「远端」
+function setupPipe() {
+  const s = setup();
+  const remote = makeRemoteRepo(s.home, s.repo);
+  return { ...s, remote };
+}
+
+// 模拟管道模式：在仓库副本之外的目录里让 pwsh 用 Invoke-Expression 执行
+// install.ps1 的脚本文本（等价于 irm <url>/install.ps1 | iex），仓库地址经
+// 环境变量 DEV_CONFIG_REPO 传入（指向 <tmp>/remote 的 file:// 地址）
+function runPipeInstall(tmp, repo, home, extraEnv = {}) {
+  return run(
+    'pwsh',
+    ['-NoProfile', '-Command', `Invoke-Expression (Get-Content -Raw '${path.join(repo, 'install.ps1')}')`],
+    {
+      cwd: tmp,
+      env: ps1Env(home, {
+        DEV_CONFIG_REPO: pathToFileURL(path.join(tmp, 'remote')).href,
+        ...extraEnv,
+      }),
+    },
+  );
+}
+
+// 断言一次成功的管道安装：克隆就位、链接指向克隆、接入块写进
+// <home>/Documents/PowerShell/profile.ps1、关键输出齐全
+function assertPipeInstalled(r, home) {
+  assert.equal(r.status, 0, `管道模式安装失败:\n${r.stdout}${r.stderr}`);
+  const clone = path.join(home, '.local', 'share', 'dev-config');
+  assert.ok(existsSync(path.join(clone, 'links.tsv')), '克隆里应有 links.tsv');
+  const link = path.join(home, '.config', 'powershell');
+  assert.ok(lstatSync(link).isSymbolicLink(), '.config/powershell 应是链接');
+  assert.equal(
+    realpathSync(link),
+    realpathSync(path.join(clone, '.config', 'powershell')),
+    '.config/powershell 应指向克隆里的目录',
+  );
+  const stub = readFileSync(path.join(home, 'Documents', 'PowerShell', 'profile.ps1'), 'utf8');
+  assert.ok(stub.includes(HOOK_START), '接入块应写进 $PROFILE 指向的文件');
+  for (const text of ['克隆仓库', '已接入 $PROFILE']) {
+    assert.ok(r.stdout.includes(text), `stdout 应包含 ${text}:\n${r.stdout}`);
+  }
+}
+
+// 24. 管道模式（iex）全新安装
+test('第 2 层：管道模式（iex）全新安装', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setupPipe();
+  assertPipeInstalled(runPipeInstall(tmp, repo, home), home);
+});
+
+// 25. 管道模式再次运行：已有克隆被 fast-forward 更新，不重新克隆
+test('第 2 层：管道模式再次运行更新已有仓库', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setupPipe();
+  const r1 = runPipeInstall(tmp, repo, home);
+  assert.equal(r1.status, 0, `首次安装失败:\n${r1.stdout}${r1.stderr}`);
+  const r2 = runPipeInstall(tmp, repo, home);
+  assert.equal(r2.status, 0, `再次运行失败:\n${r2.stdout}${r2.stderr}`);
+  assert.ok(r2.stdout.includes('更新已有仓库'), `stdout 应包含 更新已有仓库:\n${r2.stdout}`);
+  assert.ok(!r2.stdout.includes('克隆仓库'), `再次运行不应重新克隆:\n${r2.stdout}`);
+});
+
+// 26. 单独保存的脚本（旁边没有 links.tsv）+ -DryRun：只打印克隆与运行计划，
+//     home 保持为空
+test('第 2 层：单独保存的脚本 -DryRun 只打印计划', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home, remote } = setupPipe();
+  const standalone = path.join(tmp, 'standalone');
+  mkdirSync(standalone);
+  cpSync(path.join(repo, 'install.ps1'), path.join(standalone, 'install.ps1'));
+  const r = run(
+    'pwsh',
+    ['-NoProfile', '-File', path.join(standalone, 'install.ps1'), '-DryRun', '-Repo', pathToFileURL(remote).href],
+    { cwd: tmp, env: ps1Env(home) },
+  );
+  assert.equal(r.status, 0, `-DryRun 失败:\n${r.stdout}${r.stderr}`);
+  assert.deepEqual(readdirSync(home), [], 'home 应保持为空');
+  assert.ok(
+    r.stdout.split('\n').some((l) => l.startsWith('[dry-run] 克隆仓库')),
+    `stdout 应有以 [dry-run] 克隆仓库 开头的行:\n${r.stdout}`,
+  );
+  assert.ok(
+    r.stdout.split('\n').some((l) => l.startsWith('[dry-run] 运行')),
+    `stdout 应有以 [dry-run] 运行 开头的行:\n${r.stdout}`,
+  );
+});
+
+// 27. 克隆失败：退出码 1，stderr 含 git clone 失败，不留克隆目录
+test('第 2 层：管道模式克隆失败时报错退出', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setupPipe();
+  const r = runPipeInstall(tmp, repo, home, {
+    DEV_CONFIG_REPO: pathToFileURL(path.join(tmp, 'no-such-remote')).href,
+  });
+  assert.equal(r.status, 1, `应以退出码 1 失败:\n${r.stdout}${r.stderr}`);
+  assert.ok(
+    stripAnsi(r.stderr).includes('git clone 失败'),
+    `stderr 应包含 git clone 失败: ${stripAnsi(r.stderr)}`,
+  );
+  assert.ok(
+    !existsSync(path.join(home, '.local', 'share', 'dev-config')),
+    '克隆失败后不应留下克隆目录',
+  );
+});
+
+// 28. 克隆位置已有非 git 仓库的东西：先改名备份再克隆，安装照常成功
+test('第 2 层：克隆位置已有非 git 仓库的东西时先改名', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setupPipe();
+  const share = path.join(home, '.local', 'share');
+  mkdirSync(path.join(share, 'dev-config'), { recursive: true });
+  writeFileSync(path.join(share, 'dev-config', 'keep.txt'), '要保留的内容\n');
+
+  assertPipeInstalled(runPipeInstall(tmp, repo, home), home);
+
+  const entries = readdirSync(share);
+  const bakName = entries.find((n) => n.startsWith('dev-config.bak.'));
+  assert.ok(bakName, `应存在 dev-config.bak.<时间戳> 备份目录，实际: ${entries.join(', ')}`);
+  assert.equal(
+    readFileSync(path.join(share, bakName, 'keep.txt'), 'utf8'),
+    '要保留的内容\n',
+    '原目录内容应保留在备份里',
+  );
+});
+
+// 29. 单独保存的脚本（旁边没有 links.tsv）真实运行：与 iex 全新安装同效
+test('第 2 层：单独保存的脚本真实运行（克隆并安装）', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home, remote } = setupPipe();
+  const standalone = path.join(tmp, 'standalone');
+  mkdirSync(standalone);
+  cpSync(path.join(repo, 'install.ps1'), path.join(standalone, 'install.ps1'));
+  const r = run(
+    'pwsh',
+    ['-NoProfile', '-File', path.join(standalone, 'install.ps1'), '-Repo', pathToFileURL(remote).href],
+    { cwd: tmp, env: ps1Env(home) },
+  );
+  assertPipeInstalled(r, home);
+});
+
+// 用 python3 zipfile（ZIP_STORED）造一个小压缩包，返回其真实 SHA256。
+// 只用于测试（离线代替下载字体包 / 校验失败分支），内容随意。
+function makeZip(zipPath, fileNames) {
+  const script = [
+    'import sys, zipfile',
+    "zf = zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_STORED)",
+    'for name in sys.argv[2:]:',
+    "    zf.writestr(name, b'dev-config test zip data: ' + name.encode())",
+    'zf.close()',
+  ].join('\n');
+  const r = run('python3', ['-I', '-c', script, zipPath, ...fileNames]);
+  assert.equal(r.status, 0, `python3 造压缩包失败:\n${r.stderr}`);
+  return createHash('sha256').update(readFileSync(zipPath)).digest('hex');
+}
+
+// 在本地「远端」仓库里运行 git（作者信息用假值，见 makeRemoteRepo）
+function gitInRemote(remote, home, args, extraEnv = {}) {
+  return run('git', args, { cwd: remote, env: ps1Env(home, extraEnv) });
+}
+
+// 30.5 管道模式不覆盖克隆仓库里的 profile.ps1：克隆里的文件与仓库副本逐字节
+//      相同；存根在 <home>/Documents/PowerShell/profile.ps1
+test('第 2 层：管道模式不覆盖克隆仓库的 profile.ps1', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setupPipe();
+  const r = runPipeInstall(tmp, repo, home);
+  assertPipeInstalled(r, home);
+
+  const cloneProfile = path.join(home, '.local', 'share', 'dev-config', '.config', 'powershell', 'profile.ps1');
+  const repoProfile = path.join(repo, '.config', 'powershell', 'profile.ps1');
+  assert.ok(
+    readFileSync(cloneProfile).equals(readFileSync(repoProfile)),
+    '克隆仓库里的 profile.ps1 应与仓库副本逐字节相同',
+  );
+  const stub = path.join(home, 'Documents', 'PowerShell', 'profile.ps1');
+  assert.ok(existsSync(stub), `存根应建在 <home>/Documents/PowerShell/profile.ps1: ${stub}`);
+  assert.ok(readFileSync(stub, 'utf8').includes(HOOK_START), '存根应包含接入块');
+});
+
+// 30.6 单独保存的脚本带 -LinkOnly -Skip personal：链接和存根都在，但
+//      没有生成任何本机文件
+test('第 2 层：单独脚本 -LinkOnly -Skip personal 不生成本机文件', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home, remote } = setupPipe();
+  const standalone = path.join(tmp, 'standalone');
+  mkdirSync(standalone);
+  cpSync(path.join(repo, 'install.ps1'), path.join(standalone, 'install.ps1'));
+  const r = run(
+    'pwsh',
+    [
+      '-NoProfile', '-File', path.join(standalone, 'install.ps1'),
+      '-LinkOnly', '-Skip', 'personal', '-Repo', pathToFileURL(remote).href,
+    ],
+    { cwd: tmp, env: ps1Env(home) },
+  );
+  assert.equal(r.status, 0, `安装失败:\n${r.stdout}${r.stderr}`);
+
+  // 克隆就位、链接与存根都在
+  const clone = path.join(home, '.local', 'share', 'dev-config');
+  assert.ok(existsSync(path.join(clone, 'links.tsv')), '克隆里应有 links.tsv');
+  assert.ok(
+    lstatSync(path.join(home, '.config', 'git')).isSymbolicLink(),
+    '.config/git 的链接应已建立',
+  );
+  assert.ok(
+    lstatSync(path.join(home, 'AppData', 'Local', 'Microsoft', 'Windows Terminal', 'Fragments', 'dev-config')).isSymbolicLink(),
+    'Windows Terminal 配色片段的链接应已建立',
+  );
+  assert.ok(existsSync(path.join(home, 'Documents', 'PowerShell', 'profile.ps1')), '存根应已创建');
+
+  // 本机文件一个都不存在（.config/git 是链接，目标在克隆里，也不应出现）
+  for (const rel of [
+    path.join('.config', 'git', 'os.conf'),
+    path.join('.config', 'git', 'identity.conf'),
+    path.join('.config', 'git', 'local.conf'),
+    path.join('.config', 'powershell', 'local.ps1'),
+  ]) {
+    assert.ok(!existsSync(path.join(home, rel)), `不应生成 ${rel}`);
+  }
+});
+
+// 30.7 子安装失败时退出码传回：远端 links.tsv 有坏行，iex 方式退出码 1
+test('第 2 层：子安装失败时退出码传回', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home, remote } = setupPipe();
+  const linksPath = path.join(remote, 'links.tsv');
+  let raw = readFileSync(linksPath, 'utf8');
+  if (!raw.endsWith('\n')) raw += '\n';
+  appendFileSync(linksPath, 'onlyonefield\n');
+  const added = run('git', ['add', '-A'], { cwd: remote, env: ps1Env(home) });
+  assert.equal(added.status, 0, `git add 失败:\n${added.stderr}`);
+  const committed = run(
+    'git',
+    ['-c', 'user.name=smoke', '-c', 'user.email=addr.example.invalid', 'commit', '-m', 'bad line'],
+    { cwd: remote, env: ps1Env(home) },
+  );
+  assert.equal(committed.status, 0, `git commit 失败:\n${committed.stderr}`);
+
+  const r = runPipeInstall(tmp, repo, home);
+  assert.equal(r.status, 1, `应以退出码 1 失败:\n${r.stdout}${r.stderr}`);
+  assert.ok(
+    stripAnsi(r.stderr).includes('install.ps1 失败（退出码'),
+    `stderr 应包含 install.ps1 失败（退出码: ${stripAnsi(r.stderr)}`,
+  );
+});
+
+// 30.8 更新已有仓库失败时只警告、继续安装：远端历史被重写后 git pull --ff-only
+//      失败，安装照常成功（退出码 0）
+test('第 2 层：更新已有仓库失败时只警告并继续安装', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home, remote } = setupPipe();
+  const r1 = runPipeInstall(tmp, repo, home);
+  assertPipeInstalled(r1, home);
+
+  // 重写远端历史（amend 生成不同提交，固定日期保证与原提交必然不同），
+  // 使克隆里的 git pull --ff-only 不可能 fast-forward
+  const fixedDate = { GIT_AUTHOR_DATE: '2020-01-01T00:00:00+00:00', GIT_COMMITTER_DATE: '2020-01-01T00:00:00+00:00' };
+  const amend = gitInRemote(
+    remote, home,
+    ['-c', 'user.name=smoke', '-c', 'user.email=addr.example.invalid', 'commit', '--amend', '--no-edit'],
+    fixedDate,
+  );
+  assert.equal(amend.status, 0, `git commit --amend 失败:\n${amend.stdout}${amend.stderr}`);
+
+  const r2 = runPipeInstall(tmp, repo, home);
+  assert.equal(r2.status, 0, `第二次安装应以退出码 0 成功:\n${r2.stdout}${r2.stderr}`);
+  assert.ok(r2.stdout.includes('更新已有仓库'), `stdout 应包含 更新已有仓库:\n${r2.stdout}`);
+  assert.ok(
+    stripAnsi(r2.stderr).includes('git pull 失败，继续使用本地已有的副本'),
+    `stderr 应包含 git pull 失败，继续使用本地已有的副本: ${stripAnsi(r2.stderr)}`,
+  );
+});
+
+// 30.9 字体包校验失败时整个安装失败：显式跳过其它会联网或有副作用的步骤
+//      （-LinkOnly 始终跳过 font，不能再用它触发 font 步骤），哈希不匹配即
+//      退出码 1，且没有建出字体目录
+test('第 2 层：字体包校验失败时整个安装失败', { skip: SKIP_ZIP }, () => {
+  const { tmp, repo, home } = setup();
+  const zip = path.join(tmp, 'fake-font.zip');
+  makeZip(zip, ['whatever.txt']);
+  const r = installPs1(repo, home, ['-Skip', 'policy,mise,tools,module,hook,personal', '-FontArchive', zip]);
+  assert.equal(r.status, 1, `应以退出码 1 失败:\n${r.stdout}${r.stderr}`);
+  assert.ok(
+    stripAnsi(r.stderr).includes('校验失败'),
+    `stderr 应包含 校验失败: ${stripAnsi(r.stderr)}`,
+  );
+  assert.ok(
+    !existsSync(path.join(home, 'AppData', 'Local', 'Microsoft', 'Windows', 'Fonts')),
+    '校验失败时不应创建字体目录',
+  );
+});
+
+// 30.10 -LinkOnly 时字体步骤被跳过：给了 -FontArchive 也不校验、不安装
+//      （该包根本不会被读取，所以随便一个内容即可；-LinkOnly 不联网、不安装任何东西）
+test('第 2 层：-LinkOnly 时字体步骤被跳过', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  const fakeArchive = path.join(tmp, 'fake-font.zip');
+  writeFileSync(fakeArchive, '内容随意：-LinkOnly 跳过 font 步骤，这个包不会被读取\n');
+  const r = installPs1(repo, home, ['-LinkOnly', '-FontArchive', fakeArchive]);
+  assert.equal(r.status, 0, `install.ps1 失败（字体包不应被校验）:\n${r.stdout}${r.stderr}`);
+  assert.ok(
+    !existsSync(path.join(home, 'AppData', 'Local', 'Microsoft', 'Windows', 'Fonts')),
+    '-LinkOnly 下不应创建字体目录',
+  );
+});
+
+// ---------------------------------------------------------------------------
+// mise 工具 / 执行策略 / PSFzf 模块 / 安装后钩子（端到端，经 installPs1 运行）
+//
+// 需要 bash 假 mise 的用例在 Windows 上跳过（假脚本按 shebang 执行）；
+// local/after-install.ps1 只写在临时目录里的仓库副本上，绝不碰真实 $HOME。
+// ---------------------------------------------------------------------------
+
+// 写一个 bash 假 mise 到 binDir：把参数逐行、当前目录、所有 MISE_* 开头的
+// 环境变量写进 FAKE_MISE_LOG 指向的文件，然后以 FAKE_MISE_EXIT（默认 0）退出
+function writeFakeMise(binDir) {
+  mkdirSync(binDir, { recursive: true });
+  const misePath = path.join(binDir, 'mise');
+  const script = [
+    '#!/usr/bin/env bash',
+    'for a in "$@"; do',
+    "  printf 'arg: %s\\n' \"$a\" >> \"$FAKE_MISE_LOG\"",
+    'done',
+    "printf 'cwd: %s\\n' \"$(pwd)\" >> \"$FAKE_MISE_LOG\"",
+    "env | grep '^MISE_' | sort >> \"$FAKE_MISE_LOG\"",
+    'exit "${FAKE_MISE_EXIT:-0}"',
+  ].join('\n');
+  writeFileSync(misePath, script, { mode: 0o755 });
+  return misePath;
+}
+
+// 读取假 mise 的日志（去掉末尾空行）
+function readFakeMiseLog(logPath) {
+  return readFileSync(logPath, 'utf8').split('\n').filter((l) => l !== '');
+}
+
+// 31. -Tools 含空值：退出码 1，stderr 含「Tools 含有空值」，home 保持为空
+test('第 2 层：-Tools 含有空值时报错且不安装', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  const r = installPs1(repo, home, ['-Tools', 'starship,,zoxide']);
+  assert.equal(r.status, 1, `应以退出码 1 失败:\n${r.stdout}${r.stderr}`);
+  assert.ok(
+    stripAnsi(r.stderr).includes('Tools 含有空值'),
+    `stderr 应包含 Tools 含有空值: ${stripAnsi(r.stderr)}`,
+  );
+  assert.deepEqual(readdirSync(home), [], 'home 目录应保持为空');
+});
+
+// 32. 离线跑通 mise / tools：假 mise 已就位时 mise 步骤输出「已安装，跳过」、
+//     tools 步骤用假 mise 装工具（参数只有 install）；policy 与 module 在非
+//     Windows 上各自输出跳过；小结提示重新开窗口工具才进 PATH
+test('第 2 层：假 mise 下安装工具（参数只有 install）', { skip: SKIP_FAKE_MISE }, () => {
+  const { tmp, repo, home } = setup();
+  writeFakeMise(path.join(home, '.local', 'bin'));
+  const log = path.join(tmp, 'mise.log');
+  const r = installPs1(repo, home, ['-Skip', 'personal,hook'], { FAKE_MISE_LOG: log });
+  assert.equal(r.status, 0, `install.ps1 失败:\n${r.stdout}${r.stderr}`);
+  const lines = readFakeMiseLog(log);
+  assert.deepEqual(
+    lines.filter((l) => l.startsWith('arg: ')),
+    ['arg: install'],
+    '假 mise 应只收到 install',
+  );
+  assert.ok(lines.includes(`cwd: ${home}`), `假 mise 应在安装目标目录下执行:\n${lines.join('\n')}`);
+  assert.ok(r.stdout.includes('非 Windows 系统，跳过执行策略'), `stdout 应包含非 Windows 跳过执行策略:\n${r.stdout}`);
+  assert.ok(r.stdout.includes('非 Windows 系统，跳过 PSFzf 模块'), `stdout 应包含非 Windows 跳过 PSFzf 模块:\n${r.stdout}`);
+  assert.ok(r.stdout.includes('mise 已安装，跳过'), `stdout 应包含 mise 已安装，跳过:\n${r.stdout}`);
+  assert.ok(
+    r.stdout.includes('重新打开 PowerShell 窗口后，mise 管理的工具'),
+    `小结应提示重新打开 PowerShell 窗口后工具才进 PATH:\n${r.stdout}`,
+  );
+});
+
+// 33. -Tools starship,zoxide：假 mise 收到 install + 两个工具名
+test('第 2 层：-Tools 透传给 mise install', { skip: SKIP_FAKE_MISE }, () => {
+  const { tmp, repo, home } = setup();
+  writeFakeMise(path.join(home, '.local', 'bin'));
+  const log = path.join(tmp, 'mise.log');
+  const r = installPs1(
+    repo,
+    home,
+    ['-Skip', 'personal,hook', '-Tools', 'starship,zoxide'],
+    { FAKE_MISE_LOG: log },
+  );
+  assert.equal(r.status, 0, `install.ps1 失败:\n${r.stdout}${r.stderr}`);
+  assert.deepEqual(
+    readFakeMiseLog(log).filter((l) => l.startsWith('arg: ')),
+    ['arg: install', 'arg: starship', 'arg: zoxide'],
+    '假 mise 应收到 install starship zoxide',
+  );
+});
+
+// 34. -LinkOnly：mise 与 tools 被跳过，假 mise 不被调用
+test('第 2 层：-LinkOnly 跳过 mise 与 tools', { skip: SKIP_FAKE_MISE }, () => {
+  const { tmp, repo, home } = setup();
+  writeFakeMise(path.join(home, '.local', 'bin'));
+  const log = path.join(tmp, 'mise.log');
+  const r = installPs1(repo, home, ['-LinkOnly', '-Skip', 'personal,hook'], { FAKE_MISE_LOG: log });
+  assert.equal(r.status, 0, `install.ps1 失败:\n${r.stdout}${r.stderr}`);
+  assert.ok(!existsSync(log), '-LinkOnly 下假 mise 不应被调用');
+});
+
+// 35. 仓库副本里的 local/after-install.ps1 被执行（写出标记文件）
+test('第 2 层：安装后钩子被执行', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  const marker = path.join(tmp, 'hook-marker.txt');
+  mkdirSync(path.join(repo, 'local'));
+  writeFileSync(
+    path.join(repo, 'local', 'after-install.ps1'),
+    `Set-Content -LiteralPath '${marker}' -Value 'hook ran'\n`,
+  );
+  const log = path.join(tmp, 'mise.log');
+  const r = installPs1(repo, home, ['-Skip', 'personal'], { FAKE_MISE_LOG: log });
+  assert.equal(r.status, 0, `install.ps1 失败:\n${r.stdout}${r.stderr}`);
+  assert.ok(r.stdout.includes('运行安装后钩子'), `stdout 应包含 运行安装后钩子:\n${r.stdout}`);
+  assert.ok(existsSync(marker), '钩子应被执行（写出标记文件）');
+  assert.ok(readFileSync(marker, 'utf8').includes('hook ran'), '标记文件内容应来自钩子');
+});
+
+// 30. 不污染被测仓库：测试前后 SRC 文件列表相同
+test('第 2 层：测试不污染被测仓库', { skip: SKIP_NO_PWSH }, () => {
+  const after = listFiles(SRC);
+  assert.deepEqual(
+    after,
+    SRC_FILES_BEFORE,
+    'SRC 下的文件列表在测试前后不一致',
+  );
+});

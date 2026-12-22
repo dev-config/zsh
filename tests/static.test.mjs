@@ -3,11 +3,12 @@
 //
 // 只做静态分析，不联网、不改仓库；需要写文件的操作一律在临时目录里进行。
 // 用 Node 内置的 node:test 运行；部分检查依赖可选工具（shellcheck / pwsh /
-// python3），工具缺失时对应测试整体跳过。
+// python3 / zsh / bash），工具缺失时对应测试整体跳过。
 // ==============================================================================
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -16,6 +17,7 @@ import {
   makeTmp,
   copyRepo,
   hermeticEnv,
+  pwshEnv,
   run,
   readManifest,
   readAliases,
@@ -48,7 +50,11 @@ function listTextFiles() {
 //    bin/update-zsh-completions 逐个执行 zsh -n
 // ---------------------------------------------------------------------------
 
-test('第 1 层：zsh 语法检查', () => {
+test('第 1 层：zsh 语法检查', (t) => {
+  if (!hasCommand('zsh')) {
+    t.skip('未安装 zsh，跳过');
+    return;
+  }
   const targets = ['.zshenv', 'bin/update-zsh-completions'];
   for (const rel of listFiles(SRC)) {
     if (
@@ -69,7 +75,11 @@ test('第 1 层：zsh 语法检查', () => {
 // 2. bash 语法：install.sh 与 tests/ 下所有 .sh 执行 bash -n
 // ---------------------------------------------------------------------------
 
-test('第 1 层：bash 语法检查', () => {
+test('第 1 层：bash 语法检查', (t) => {
+  if (!hasCommand('bash')) {
+    t.skip('未安装 bash，跳过');
+    return;
+  }
   const targets = [
     'install.sh',
     ...listFiles(SRC).filter((rel) => rel.startsWith('tests/') && rel.endsWith('.sh')),
@@ -275,7 +285,11 @@ test('第 1 层：aliases.tsv 格式检查', () => {
 //    alias 内建的名称集合 == 表里 scope 不是 pwsh 的名称
 // ---------------------------------------------------------------------------
 
-test('第 1 层：别名表能被 zsh 正确加载', () => {
+test('第 1 层：别名表能被 zsh 正确加载', (t) => {
+  if (!hasCommand('zsh')) {
+    t.skip('未安装 zsh，跳过');
+    return;
+  }
   const expected = new Set(
     readAliases().filter((row) => row.scope !== 'pwsh').map((row) => row.name),
   );
@@ -343,17 +357,7 @@ test('第 1 层：pwsh 别名不与内置别名冲突', (t) => {
 //     新增的全局函数集合 == 表里 scope 不是 zsh 的名称
 // ---------------------------------------------------------------------------
 
-// hermeticEnv 会整体替换环境变量；而测试镜像里的 pwsh 没装 libicu，依赖镜像
-// 构建时设置的 DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1（见 tests/Dockerfile）。
-// 这里把父进程（容器）里已设置的该变量透传下去，其余环境保持 hermetic；
-// 宿主机没设置该变量时就不传，对真实环境无副作用。
-function pwshEnv(extraEnv) {
-  const env = { ...extraEnv };
-  if (process.env.DOTNET_SYSTEM_GLOBALIZATION_INVARIANT !== undefined) {
-    env.DOTNET_SYSTEM_GLOBALIZATION_INVARIANT = process.env.DOTNET_SYSTEM_GLOBALIZATION_INVARIANT;
-  }
-  return env;
-}
+// pwshEnv 已移到 lib.mjs（link-ps.test.mjs 也要用），从这里导入。
 
 test('第 1 层：别名表能被 pwsh 正确加载', (t) => {
   if (!hasCommand('pwsh')) {
@@ -761,6 +765,120 @@ test('第 1 层：JSON 文件可解析', () => {
       `JSON 解析失败: ${rel}`,
     );
   }
+});
+
+// ---------------------------------------------------------------------------
+// 9.5 Windows Terminal 片段：GUID（UUID v5，命名空间 + 配置文件名的
+//     不带 BOM 的 UTF-16LE）与配色方案与 install.ps1 里的字体族名一致
+// ---------------------------------------------------------------------------
+
+// UUID v5（SHA-1）：输入 = 命名空间的 16 字节 + 名字的不带 BOM 的 UTF-16LE
+// 字节；再把版本号设为 5、variant 位设为 RFC 4122。返回带花括号的大写形式
+// （Windows Terminal 的写法；比较时统一小写）。
+function uuidv5(namespaceHex, name) {
+  const nsBytes = Buffer.from(namespaceHex.replace(/-/g, ''), 'hex');
+  const nameBytes = Buffer.from(name, 'utf16le');
+  const hash = createHash('sha1').update(nsBytes).update(nameBytes).digest();
+  hash[6] = (hash[6] & 0x0f) | 0x50;
+  hash[8] = (hash[8] & 0x3f) | 0x80;
+  const hex = hash.subarray(0, 16).toString('hex');
+  const id = [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    hex.slice(12, 16),
+    hex.slice(16, 20),
+    hex.slice(20, 32),
+  ].join('-');
+  return `{${id.toUpperCase()}}`;
+}
+
+// Windows Terminal 用来自动生成 profile 的命名空间 UUID
+const WT_NAMESPACE = '2bde4a90-d05f-401c-9492-e40884ead1d8';
+// 六种安装方式下 PowerShell 7 配置文件的自动生成名字
+const PS_PROFILE_NAMES = [
+  'PowerShell',
+  'PowerShell (msix)',
+  'PowerShell Preview',
+  'PowerShell Preview (msix)',
+  'PowerShell (dotnet global)',
+  'PowerShell (scoop)',
+];
+
+test('第 1 层：Windows Terminal 片段的 GUID 与配色正确', () => {
+  // 先自检 uuidv5：文档里的示例 Ubuntu -> {2c4de342-38b7-51cf-b940-2309a097f518}
+  assert.equal(
+    uuidv5(WT_NAMESPACE, 'Ubuntu').toLowerCase(),
+    '{2c4de342-38b7-51cf-b940-2309a097f518}',
+    'uuidv5 自检失败（应与文档示例一致）',
+  );
+
+  const fragment = JSON.parse(
+    readFileSync(path.join(SRC, '.config', 'windows-terminal', 'dev-config.json'), 'utf8'),
+  );
+  assert.equal(fragment.schemes.length, 1, 'schemes 应恰好有一个配色方案');
+  assert.equal(fragment.profiles.length, PS_PROFILE_NAMES.length, 'profiles 应覆盖六个 PowerShell 配置文件');
+
+  // 六个 updates（排序后）等于六个配置文件名算出的 GUID（排序后）
+  const expectedGuids = PS_PROFILE_NAMES.map((n) => uuidv5(WT_NAMESPACE, n).toLowerCase()).sort();
+  const updates = fragment.profiles.map((p) => String(p.updates).toLowerCase()).sort();
+  assert.deepEqual(updates, expectedGuids, '六个 updates GUID 与配置文件名算出的 UUID v5 不一致');
+
+  // 每个元素的 colorScheme 等于 schemes[0].name；font.face 是 Maple Mono NF CN
+  for (const p of fragment.profiles) {
+    assert.equal(p.colorScheme, fragment.schemes[0].name, `updates=${p.updates} 的 colorScheme 不一致`);
+    assert.equal(p.font.face, 'Maple Mono NF CN', `updates=${p.updates} 的 font.face 不一致`);
+  }
+
+  // 配色方案：16 个颜色键 + background/foreground/cursorColor/selectionBackground，
+  // 每个值都是 #rrggbb
+  const scheme = fragment.schemes[0];
+  const colorKeys = [
+    'black', 'red', 'green', 'yellow', 'blue', 'purple', 'cyan', 'white',
+    'brightBlack', 'brightRed', 'brightGreen', 'brightYellow', 'brightBlue',
+    'brightPurple', 'brightCyan', 'brightWhite',
+  ];
+  for (const key of [...colorKeys, 'background', 'foreground', 'cursorColor', 'selectionBackground']) {
+    assert.ok(
+      typeof scheme[key] === 'string' && /^#[0-9a-f]{6}$/.test(scheme[key]),
+      `配色方案的 ${key} 应为 #rrggbb 形式，实际: ${scheme[key]}`,
+    );
+  }
+  assert.equal(typeof scheme.name, 'string', '配色方案应有 name');
+
+  // font.face 与 install.ps1 里 $script:FontFiles 的族名一致（防止两处各改各的）
+  const ps1 = readFileSync(path.join(SRC, 'install.ps1'), 'utf8');
+  const fontFilesMatch = ps1.match(/\$script:FontFiles = \[ordered\]@\{([\s\S]*?)\n\}/);
+  assert.ok(fontFilesMatch, 'install.ps1 里应存在 $script:FontFiles 定义');
+  const regNames = [...fontFilesMatch[1].matchAll(/'MapleMono-[^']*\.ttf'\s*=\s*'([^']*)'/g)].map((m) => m[1]);
+  assert.equal(regNames.length, 4, `$script:FontFiles 应有四个字重，实际: ${JSON.stringify(regNames)}`);
+  const families = [...new Set(regNames.map(
+    (v) => v.replace(/ \(TrueType\)$/, '').replace(/ (Bold Italic|Italic|Bold)$/, ''),
+  ))];
+  assert.deepEqual(
+    families,
+    ['Maple Mono NF CN'],
+    `四个值名去掉后缀后应是同一个族名 Maple Mono NF CN，实际: ${JSON.stringify(families)}`,
+  );
+  assert.equal(fragment.profiles[0].font.face, families[0], '片段里的 font.face 应与 install.ps1 的字体族名一致');
+
+  // $script:FontSha256 是 64 位小写十六进制；$script:FontUrl 含 /<版本>/ 目录段
+  // 和 MapleMono-NF-CN.zip
+  assert.ok(
+    /\$script:FontSha256 = '[0-9a-f]{64}'/.test(ps1),
+    "install.ps1 里 $script:FontSha256 应为 64 位小写十六进制",
+  );
+  const versionMatch = ps1.match(/\$script:FontVersion = '([^']*)'/);
+  assert.ok(versionMatch, 'install.ps1 里应存在 $script:FontVersion');
+  const urlMatch = ps1.match(/\$script:FontUrl = '([^']*)'/);
+  assert.ok(urlMatch, 'install.ps1 里应存在 $script:FontUrl');
+  assert.ok(
+    urlMatch[1].includes(`/${versionMatch[1]}/`),
+    `FontUrl 应包含 /${versionMatch[1]}/ 目录段: ${urlMatch[1]}`,
+  );
+  assert.ok(
+    urlMatch[1].includes('MapleMono-NF-CN.zip'),
+    `FontUrl 应包含 MapleMono-NF-CN.zip: ${urlMatch[1]}`,
+  );
 });
 
 // ---------------------------------------------------------------------------
