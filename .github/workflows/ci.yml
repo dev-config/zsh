@@ -2,14 +2,26 @@
 # CI —— 三层测试
 #
 # 任务 1 static-and-link: 第 1 层静态检查 + 第 2 层隔离链接测试。
-#   ubuntu 需要补装 zsh（macOS 自带）；macOS 需要补装 shellcheck（ubuntu 预装）。
-#   macOS runner 没有 PowerShell，PowerShell 相关检查自动跳过，属正常情况。
+#   ubuntu 需要补装 zsh（macOS 自带）；macOS 需要补装 shellcheck（ubuntu 预装）；
+#   Windows 的 pwsh 与 PSScriptAnalyzer 预装。Windows runner 上没有 zsh，zsh
+#   侧的静态测试会整体跳过（zsh 一侧由 ubuntu 与 macOS 的任务覆盖），无需补装。
+#   macOS runner 没有 PowerShell，PowerShell 相关检查自动跳过，属正常情况；
+#   tests/link-ps.test.mjs、tests/install-ps.test.mjs 与 tests/steps-ps.test.mjs
+#   （install.ps1 的 $PROFILE 接入、本机文件生成与各步骤函数单元测试）在
+#   没有 pwsh 的 runner（macOS）上也自动跳过。
 #
-# 任务 2 install: 第 3 层真实安装冒烟（tests/install-scenario.sh）。
-#   安装目标是一个临时 HOME，不会改动 runner 的真实 $HOME；需要联网
-#   （下载 mise / CLI 工具 / zinit 插件），所以超时给到 40 分钟。
+# 任务 2 install: 第 3 层真实安装冒烟。
+#   ubuntu / macOS 跑 tests/install-scenario.sh，安装目标是一个临时 HOME，
+#   不会改动 runner 的真实 $HOME；需要联网（下载 mise / CLI 工具 / zinit
+#   插件），超时 40 分钟。
+#   Windows 跑 tests/install-scenario.ps1 -Full——全量模式会不带 -Home 地
+#   运行 install.ps1，改动当前用户真实的配置（$PROFILE、执行策略、PSFzf
+#   模块、字体和注册表），只适合一次性的 CI 虚拟机；runner 没有 winget 和
+#   Windows Terminal，安装脚本会以警告跳过对应步骤。字体包较大（下载加
+#   注册），所以超时放宽到 60 分钟。
 #
-# 两个 runner 镜像都预装 Node 24，无需 actions/setup-node。
+# ubuntu / macOS 的 runner 镜像预装 Node 24，Windows 预装 Node 与 PowerShell 7，
+# 无需 actions/setup-node。
 # ==============================================================================
 name: CI
 
@@ -34,13 +46,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
 
+      # 脚本是 bash 语法，三个系统统一用 bash 执行（Windows runner 预装 Git Bash）
       - name: 安装前置工具（ubuntu 补 zsh；macOS 补 shellcheck）
+        if: runner.os != 'Windows'
+        shell: bash
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
             sudo apt-get update && sudo apt-get install -y zsh
@@ -49,19 +64,27 @@ jobs:
           fi
 
       - name: 运行第 1、2 层测试
-        run: node --test tests/static.test.mjs tests/link.test.mjs
+        run: node --test tests/static.test.mjs tests/link.test.mjs tests/link-ps.test.mjs tests/install-ps.test.mjs tests/steps-ps.test.mjs tests/profile-init.test.mjs
 
-  # 第 3 层：真实安装一遍并做冒烟断言（临时 HOME，需要联网，较慢）
+  # 第 3 层：真实安装一遍并做冒烟断言（需要联网，较慢）
   install:
     name: install (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
 
+      # ubuntu / macOS：临时 HOME，不改动 runner 的真实 $HOME
       - name: 真实安装并冒烟断言（临时 HOME）
+        if: runner.os != 'Windows'
         run: bash tests/install-scenario.sh
+
+      # Windows：全量模式——改动的是一次性虚拟机的用户配置（$PROFILE、执行
+      # 策略、PSFzf 模块、字体与注册表）；字体包较大，耗时较长
+      - name: 真实安装并冒烟断言（全量模式，一次性虚拟机）
+        if: runner.os == 'Windows'
+        run: pwsh -NoProfile -File tests/install-scenario.ps1 -Full
