@@ -894,9 +894,11 @@ Add-DevTerminal
   const r = runLibrary(repo, home, body);
   assert.equal(r.status, 0, `runLibrary 失败:\n${r.stdout}${r.stderr}`);
   assert.ok(lstatSync(fragment).isSymbolicLink(), '配色片段应是链接');
+  // Windows 上 junction 目标字符串与 Node 规范化的字符串可能有大小写 / 8.3
+  // 短路径差异，两边都先 realpathSync 再比较（Linux 上恒等）
   assert.equal(
-    stripLinkPrefix(readlinkSync(fragment)),
-    path.join(realpathSync(repo), '.config', 'windows-terminal'),
+    realpathSync(stripLinkPrefix(readlinkSync(fragment))),
+    realpathSync(path.join(repo, '.config', 'windows-terminal')),
     '配色片段应指向仓库副本的 .config/windows-terminal',
   );
 
@@ -928,4 +930,97 @@ Remove-DevLink -Rows @((Get-DevTerminalFragmentRow)) -TargetHome (Get-DevLocalAp
   const r2 = runLibrary(repo, home, removeBody);
   assert.equal(r2.status, 0, `撤销失败:\n${r2.stdout}${r2.stderr}`);
   assert.ok(!pathExistsAny(fragment), '撤销后配色片段链接应消失');
+});
+
+// ---------------------------------------------------------------------------
+// 步骤 terminal：-Home / -LinkOnly 时不检查、不安装 Windows Terminal
+// ---------------------------------------------------------------------------
+
+// 写一个 bash 假 winget 到 binDir：被调用时往 FAKE_WINGET_LOG 指向的文件里写
+// 一行然后以 0 退出。脚本按 shebang 执行，Windows 上跑不了（用例随之跳过）。
+function writeFakeWinget(binDir) {
+  mkdirSync(binDir, { recursive: true });
+  const wingetPath = path.join(binDir, 'winget');
+  const script = [
+    '#!/usr/bin/env bash',
+    'printf \'winget: %s\\n\' "$*" >> "$FAKE_WINGET_LOG"',
+    'exit 0',
+  ].join('\n');
+  writeFileSync(wingetPath, script, { mode: 0o755 });
+  return wingetPath;
+}
+
+// 读取假 winget 的标记文件（去掉末尾空行），每个非空行对应一次调用
+function readFakeWingetLog(logPath) {
+  return readFileSync(logPath, 'utf8').split('\n').filter((l) => l !== '');
+}
+
+// 假 winget 是 bash 脚本（按 shebang 执行），Windows 上跑不了
+const SKIP_FAKE_WINGET = SKIP_NO_PWSH || (isWindows ? 'Windows 上跑不了 bash 假 winget，跳过' : false);
+
+// 设 $script:DevIsWindowsTarget = $true、替身 Test-DevWindowsTerminalInstalled
+// 返回 $false（没装）、假 winget 放进 PATH（runLibrary 的 PATH 由 hermeticEnv
+// 固定，要把假 winget 的目录拼在最前面），然后调 Add-DevTerminal：
+//   ▸ 给了 -Home -> 不检查也不安装：假 winget 不被调用，输出说明信息；
+//   ▸ 没给 -Home -> 假 winget 被调用一次；
+//   ▸ -LinkOnly -> 假 winget 不被调用。
+test('步骤 terminal：-Home 时不检查也不安装 Windows Terminal', { skip: SKIP_FAKE_WINGET }, () => {
+  const pathWithFake = (binDir) => `${binDir}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`;
+
+  // (a) 给了 -Home：假 winget 不被调用，输出「不检查也不安装 Windows Terminal」
+  {
+    const { tmp, repo, home } = setup();
+    const binDir = path.join(tmp, 'bin');
+    writeFakeWinget(binDir);
+    const log = path.join(tmp, 'winget.log');
+    const body = libPreamble(repo, home, `
+$script:DevIsWindowsTarget = $true
+$script:OptLinkOnly = $false
+$script:OptHome = '${home}'
+function Test-DevWindowsTerminalInstalled { return $false }
+Add-DevTerminal
+`);
+    const r = runLibrary(repo, home, body, { FAKE_WINGET_LOG: log, PATH: pathWithFake(binDir) });
+    assert.equal(r.status, 0, `runLibrary 失败:\n${r.stdout}${r.stderr}`);
+    assert.ok(!existsSync(log), '-Home 下假 winget 不应被调用');
+    assert.ok(
+      r.stdout.includes('不检查也不安装 Windows Terminal'),
+      `stdout 应包含 不检查也不安装 Windows Terminal:\n${r.stdout}`,
+    );
+  }
+  // (b) 没给 -Home：假 winget 被调用一次
+  {
+    const { tmp, repo, home } = setup();
+    const binDir = path.join(tmp, 'bin');
+    writeFakeWinget(binDir);
+    const log = path.join(tmp, 'winget.log');
+    const body = libPreamble(repo, home, `
+$script:DevIsWindowsTarget = $true
+$script:OptLinkOnly = $false
+$script:OptHome = ''
+function Test-DevWindowsTerminalInstalled { return $false }
+Add-DevTerminal
+`);
+    const r = runLibrary(repo, home, body, { FAKE_WINGET_LOG: log, PATH: pathWithFake(binDir) });
+    assert.equal(r.status, 0, `runLibrary 失败:\n${r.stdout}${r.stderr}`);
+    assert.ok(existsSync(log), '没给 -Home 时假 winget 应被调用（标记文件应存在）');
+    assert.equal(readFakeWingetLog(log).length, 1, '假 winget 应恰好被调用一次');
+  }
+  // (c) -LinkOnly：假 winget 不被调用
+  {
+    const { tmp, repo, home } = setup();
+    const binDir = path.join(tmp, 'bin');
+    writeFakeWinget(binDir);
+    const log = path.join(tmp, 'winget.log');
+    const body = libPreamble(repo, home, `
+$script:DevIsWindowsTarget = $true
+$script:OptLinkOnly = $true
+$script:OptHome = ''
+function Test-DevWindowsTerminalInstalled { return $false }
+Add-DevTerminal
+`);
+    const r = runLibrary(repo, home, body, { FAKE_WINGET_LOG: log, PATH: pathWithFake(binDir) });
+    assert.equal(r.status, 0, `runLibrary 失败:\n${r.stdout}${r.stderr}`);
+    assert.ok(!existsSync(log), '-LinkOnly 下假 winget 不应被调用');
+  }
 });

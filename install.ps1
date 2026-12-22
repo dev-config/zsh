@@ -31,6 +31,7 @@
 #       irm https://<仓库地址>/install.ps1 | iex
 #     管道模式下先把仓库克隆/更新到 <HOME>/.local/share/dev-config，再在子进程
 #     里运行仓库里的 install.ps1（地址可用 -Repo 或环境变量 DEV_CONFIG_REPO 覆盖）。
+#     管道模式无法传参数，要跳过步骤可用环境变量 DEV_CONFIG_SKIP（与 -Skip 等价）。
 #
 # ==============================================================================
 #>
@@ -117,8 +118,17 @@ $script:FontFiles = [ordered]@{
 # 命令行选项的原始值
 $script:OptHome = $TargetHome
 # -File 方式运行时 pwsh 不把 font,terminal 拆成数组，这里统一按逗号再拆一次，
-# 让 -Skip font,terminal 在各种调用方式下都得到同样的数组（空元素留给 Main 校验）
+# 让 -Skip font,terminal 在各种调用方式下都得到同样的数组（空元素留给 Main 校验）。
+# 环境变量 DEV_CONFIG_SKIP（逗号分隔，与 -Skip 等价）里的步骤排在最前面：管道
+# 模式（irm ... | iex）无法传参数，只能用它跳过步骤；两种来源合并后一起交给
+# Main 做校验（空元素与未知值都报错）。
 $script:OptSkip = @()
+$devConfigSkipEnv = [Environment]::GetEnvironmentVariable('DEV_CONFIG_SKIP')
+if (-not [string]::IsNullOrEmpty($devConfigSkipEnv)) {
+    foreach ($s in ($devConfigSkipEnv -split ',')) {
+        $script:OptSkip = $script:OptSkip + @($s)
+    }
+}
 if ($null -ne $Skip) {
     foreach ($s in $Skip) {
         $script:OptSkip = $script:OptSkip + @($s -split ',')
@@ -219,6 +229,8 @@ function Show-DevUsage {
 
 环境变量:
   DEV_CONFIG_REPO                   管道模式下的仓库地址（-Repo 优先）
+  DEV_CONFIG_SKIP                   与 -Skip 等价（逗号分隔），与 -Skip 合并使用；
+                                    管道模式（irm ... | iex）无法传参数，用它跳过步骤
   DEV_CONFIG_GIT_NAME / DEV_CONFIG_GIT_EMAIL
                        生成 identity.conf 时优先使用的 git 姓名与邮箱
 '@
@@ -1096,8 +1108,10 @@ function Install-DevWindowsTerminal {
 }
 
 function Add-DevTerminal {
-    # 建配色片段的链接；Windows 上（不是 -LinkOnly 时）没装 Windows Terminal
-    # 就用 winget 装。非 Windows 只建链接（install.ps1 在非 Windows 仅供测试）。
+    # 建配色片段的链接；Windows 目标上（不是 -LinkOnly、也没有 -Home 时）没装
+    # Windows Terminal 就用 winget 装。非 Windows 目标只建链接（install.ps1 在
+    # 非 Windows 仅供测试）。-Home 模式不改动目标目录之外的任何用户级设置，
+    # 所以连「Windows Terminal 装没装」都不检查，更不安装。
     $srcDir = Join-Path $script:RepoRoot '.config/windows-terminal'
     if (-not (Test-Path -LiteralPath $srcDir -PathType Container)) {
         Write-DevWarn '仓库里没有 .config/windows-terminal，跳过 Windows Terminal 配色片段'
@@ -1105,7 +1119,16 @@ function Add-DevTerminal {
     }
     Add-DevLink -Row (Get-DevTerminalFragmentRow) -TargetHome (Get-DevLocalAppData)
 
-    if (-not ($IsWindows -and -not $script:OptLinkOnly)) {
+    # 平台判断读 $script:DevIsWindowsTarget 而不是 $IsWindows，理由同 Add-DevMise：
+    # 单元测试把它设成 $true 即可在 Linux 上覆盖 Windows 分支。
+    if (-not $script:DevIsWindowsTarget) {
+        return
+    }
+    if ($script:OptLinkOnly) {
+        return
+    }
+    if (-not [string]::IsNullOrEmpty($script:OptHome)) {
+        Write-DevInfo '（-Home 模式不改动目标目录之外的设置）不检查也不安装 Windows Terminal'
         return
     }
     if (Test-DevWindowsTerminalInstalled) {
@@ -1398,6 +1421,8 @@ function Get-DevChildArgument {
     # 子进程 install.ps1 的参数列表：固定带 -Yes；-LinkOnly、-Skip 与 -Tools
     # 有给就透传（单独保存的脚本用 -File 运行时可以带参数）。-Home、
     # -ProfilePath、-DryRun 不传：管道模式永远安装到当前用户的 $HOME。
+    # -Skip 拼自 $script:OptSkip，已含环境变量 DEV_CONFIG_SKIP 里的步骤，
+    # 不用另外透传。
     $childArgs = @('-Yes')
     if ($script:OptLinkOnly) {
         $childArgs = $childArgs + @('-LinkOnly')

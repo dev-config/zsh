@@ -28,7 +28,7 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
-  unlinkSync,
+  rmSync,
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
@@ -37,6 +37,7 @@ import {
   SRC,
   makeTmp,
   copyRepo,
+  expectedLocalAppData,
   installPs1,
   ps1Env,
   run,
@@ -55,6 +56,18 @@ const SKIP_NO_PYTHON3 = hasCommand('python3') ? false : '未安装 python3，跳
 const SKIP_ZIP = SKIP_NO_PWSH || SKIP_NO_PYTHON3;
 // 假 mise 是 bash 脚本（按 shebang 执行），Windows 上跑不了
 const SKIP_FAKE_MISE = SKIP_NO_PWSH || (isWindows ? 'Windows 上跑不了 bash 假 mise，跳过' : false);
+// 管道模式一节的测试都会不带 -Home 运行 install.ps1（iex 或单独保存的脚本
+// -File）。Windows 上 $PROFILE 的位置取自系统的「文档」文件夹（注册表里的
+// 用户设置），不受环境变量影响——把 HOME/USERPROFILE 指到临时目录并不能让
+// $PROFILE 跟着走：不带 -Home 运行会写入真实的 $PROFILE，也会触发真实的安装
+// 步骤（放宽执行策略、winget、字体注册表等）。所以该节测试在 Windows 上整体
+// 跳过；Linux / macOS 上 install.ps1 仅供测试（按 Windows 布局落到临时 home），
+// 绝不碰真实 $HOME，照常运行。
+const SKIP_PIPE_ON_WINDOWS = isWindows
+  ? 'Windows 上 $PROFILE 的位置取自系统的「文档」文件夹、不受环境变量影响；'
+    + '不带 -Home 运行会写入真实的 $PROFILE，也会触发真实的安装步骤，跳过'
+  : false;
+const SKIP_PIPE = SKIP_NO_PWSH || SKIP_PIPE_ON_WINDOWS || false;
 
 // 常用参数：-LinkOnly 覆盖链接、$PROFILE 接入与本机文件生成，不联网不安装
 const ARGS = ['-LinkOnly'];
@@ -87,6 +100,13 @@ function setup() {
 // pwsh 的报错里可能带 ANSI 转义序列，匹配前去掉
 function stripAnsi(s) {
   return s.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
+}
+
+// 删除链接（junction / 符号链接目录）：Windows 上 unlinkSync 删不掉 junction。
+// rmSync 对 junction / 符号链接只删链接本身，不会进入链接目标（recursive 对
+// 链接目标的内容不生效）。
+function removeLink(p) {
+  rmSync(p, { recursive: true, force: true });
 }
 
 // 递归收集 root 下名字里带 .bak. 的条目（相对路径）
@@ -176,11 +196,17 @@ $out = . '${stubPath(home)}'
   assert.equal(r2.stderr, '', '点号加载存根不应产生错误输出');
   const result = JSON.parse(r2.stdout);
   const repoReal = realpathSync(repo);
-  assert.equal(result.root, repoReal, 'DEV_CONFIG_ROOT 应等于仓库副本的真实路径');
+  // Windows 上 DEV_CONFIG_ROOT 经 junction 解析而来，字符串可能与 Node 拼出的
+  // 有大小写 / 8.3 短路径差异，两边都先 realpathSync 再比较（Linux 上恒等）
+  assert.equal(
+    realpathSync(result.root),
+    repoReal,
+    'DEV_CONFIG_ROOT 应等于仓库副本的真实路径',
+  );
   assert.equal(result.mkcd, true, 'mkcd 应为函数');
   assert.equal(result.proxyOn, true, 'proxy_on 应为函数');
   assert.equal(
-    result.starship,
+    realpathSync(result.starship),
     path.join(repoReal, '.config', 'starship.toml'),
     'STARSHIP_CONFIG 应指向仓库里的 .config/starship.toml',
   );
@@ -292,7 +318,7 @@ test('第 2 层：链接不在时加载存根给出警告', { skip: SKIP_NO_PWSH
   const r1 = installPs1(repo, home, ARGS);
   assert.equal(r1.status, 0, `安装失败:\n${r1.stdout}${r1.stderr}`);
 
-  unlinkSync(path.join(home, '.config', 'powershell'));
+  removeLink(path.join(home, '.config', 'powershell'));
   const r2 = run('pwsh', ['-NoProfile', '-Command', `$null = . '${stubPath(home)}'`], {
     cwd: tmp,
     env: ps1Env(home),
@@ -626,6 +652,14 @@ test('第 2 层：警告走 stderr', { skip: SKIP_NO_PWSH }, () => {
 //   ▸ 单独保存的脚本：把 install.ps1 复制到旁边没有 links.tsv 的目录里用
 //     -File 运行（iex 无法传参，-DryRun 之类只能这样覆盖）。
 // 全程在仓库副本之外的临时目录里运行，绝不碰真实 $HOME。
+//
+// ▸ Windows 上本节的测试全部跳过：本节测试都不带 -Home 运行 install.ps1，
+//   而 Windows 上 $PROFILE 的位置取自系统的「文档」文件夹（注册表里的用户
+//   设置），不受环境变量影响——把 HOME/USERPROFILE 指到临时目录并不能让
+//   $PROFILE 跟着走，不带 -Home 运行会写入真实的 $PROFILE，也会触发真实的
+//   安装步骤（放宽执行策略、winget、字体注册表等）。Linux 容器与 macOS 上
+//   install.ps1 仅供测试，一切落点都在临时目录里，照常运行。
+//
 // 注：本测试环境（Linux 容器 / ubuntu runner）里子进程 install.ps1 不带
 // -Home，Get-DevProfilePath 按 Windows 布局取 <HOME>\Documents\PowerShell\
 // profile.ps1（真实 Windows 上同位置，行为一致）；仓库克隆自己的
@@ -693,13 +727,13 @@ function assertPipeInstalled(r, home) {
 }
 
 // 24. 管道模式（iex）全新安装
-test('第 2 层：管道模式（iex）全新安装', { skip: SKIP_NO_PWSH }, () => {
+test('第 2 层：管道模式（iex）全新安装', { skip: SKIP_PIPE }, () => {
   const { tmp, repo, home } = setupPipe();
   assertPipeInstalled(runPipeInstall(tmp, repo, home), home);
 });
 
 // 25. 管道模式再次运行：已有克隆被 fast-forward 更新，不重新克隆
-test('第 2 层：管道模式再次运行更新已有仓库', { skip: SKIP_NO_PWSH }, () => {
+test('第 2 层：管道模式再次运行更新已有仓库', { skip: SKIP_PIPE }, () => {
   const { tmp, repo, home } = setupPipe();
   const r1 = runPipeInstall(tmp, repo, home);
   assert.equal(r1.status, 0, `首次安装失败:\n${r1.stdout}${r1.stderr}`);
@@ -711,7 +745,7 @@ test('第 2 层：管道模式再次运行更新已有仓库', { skip: SKIP_NO_P
 
 // 26. 单独保存的脚本（旁边没有 links.tsv）+ -DryRun：只打印克隆与运行计划，
 //     home 保持为空
-test('第 2 层：单独保存的脚本 -DryRun 只打印计划', { skip: SKIP_NO_PWSH }, () => {
+test('第 2 层：单独保存的脚本 -DryRun 只打印计划', { skip: SKIP_PIPE }, () => {
   const { tmp, repo, home, remote } = setupPipe();
   const standalone = path.join(tmp, 'standalone');
   mkdirSync(standalone);
@@ -734,7 +768,7 @@ test('第 2 层：单独保存的脚本 -DryRun 只打印计划', { skip: SKIP_N
 });
 
 // 27. 克隆失败：退出码 1，stderr 含 git clone 失败，不留克隆目录
-test('第 2 层：管道模式克隆失败时报错退出', { skip: SKIP_NO_PWSH }, () => {
+test('第 2 层：管道模式克隆失败时报错退出', { skip: SKIP_PIPE }, () => {
   const { tmp, repo, home } = setupPipe();
   const r = runPipeInstall(tmp, repo, home, {
     DEV_CONFIG_REPO: pathToFileURL(path.join(tmp, 'no-such-remote')).href,
@@ -751,7 +785,7 @@ test('第 2 层：管道模式克隆失败时报错退出', { skip: SKIP_NO_PWSH
 });
 
 // 28. 克隆位置已有非 git 仓库的东西：先改名备份再克隆，安装照常成功
-test('第 2 层：克隆位置已有非 git 仓库的东西时先改名', { skip: SKIP_NO_PWSH }, () => {
+test('第 2 层：克隆位置已有非 git 仓库的东西时先改名', { skip: SKIP_PIPE }, () => {
   const { tmp, repo, home } = setupPipe();
   const share = path.join(home, '.local', 'share');
   mkdirSync(path.join(share, 'dev-config'), { recursive: true });
@@ -770,7 +804,7 @@ test('第 2 层：克隆位置已有非 git 仓库的东西时先改名', { skip
 });
 
 // 29. 单独保存的脚本（旁边没有 links.tsv）真实运行：与 iex 全新安装同效
-test('第 2 层：单独保存的脚本真实运行（克隆并安装）', { skip: SKIP_NO_PWSH }, () => {
+test('第 2 层：单独保存的脚本真实运行（克隆并安装）', { skip: SKIP_PIPE }, () => {
   const { tmp, repo, home, remote } = setupPipe();
   const standalone = path.join(tmp, 'standalone');
   mkdirSync(standalone);
@@ -805,7 +839,7 @@ function gitInRemote(remote, home, args, extraEnv = {}) {
 
 // 30.5 管道模式不覆盖克隆仓库里的 profile.ps1：克隆里的文件与仓库副本逐字节
 //      相同；存根在 <home>/Documents/PowerShell/profile.ps1
-test('第 2 层：管道模式不覆盖克隆仓库的 profile.ps1', { skip: SKIP_NO_PWSH }, () => {
+test('第 2 层：管道模式不覆盖克隆仓库的 profile.ps1', { skip: SKIP_PIPE }, () => {
   const { tmp, repo, home } = setupPipe();
   const r = runPipeInstall(tmp, repo, home);
   assertPipeInstalled(r, home);
@@ -823,7 +857,7 @@ test('第 2 层：管道模式不覆盖克隆仓库的 profile.ps1', { skip: SKI
 
 // 30.6 单独保存的脚本带 -LinkOnly -Skip personal：链接和存根都在，但
 //      没有生成任何本机文件
-test('第 2 层：单独脚本 -LinkOnly -Skip personal 不生成本机文件', { skip: SKIP_NO_PWSH }, () => {
+test('第 2 层：单独脚本 -LinkOnly -Skip personal 不生成本机文件', { skip: SKIP_PIPE }, () => {
   const { tmp, repo, home, remote } = setupPipe();
   const standalone = path.join(tmp, 'standalone');
   mkdirSync(standalone);
@@ -845,8 +879,11 @@ test('第 2 层：单独脚本 -LinkOnly -Skip personal 不生成本机文件', 
     lstatSync(path.join(home, '.config', 'git')).isSymbolicLink(),
     '.config/git 的链接应已建立',
   );
+  // 管道模式不带 -Home，配色片段的落点按 install.ps1 的 Get-DevLocalAppData：
+  // Windows 上随 $env:LOCALAPPDATA（pwshEnv 把它指到 PWSH_STATE_ROOT 下，
+  // 见 lib.mjs），其它平台是 <home>\AppData\Local
   assert.ok(
-    lstatSync(path.join(home, 'AppData', 'Local', 'Microsoft', 'Windows Terminal', 'Fragments', 'dev-config')).isSymbolicLink(),
+    lstatSync(path.join(expectedLocalAppData(home), 'Microsoft', 'Windows Terminal', 'Fragments', 'dev-config')).isSymbolicLink(),
     'Windows Terminal 配色片段的链接应已建立',
   );
   assert.ok(existsSync(path.join(home, 'Documents', 'PowerShell', 'profile.ps1')), '存根应已创建');
@@ -863,7 +900,7 @@ test('第 2 层：单独脚本 -LinkOnly -Skip personal 不生成本机文件', 
 });
 
 // 30.7 子安装失败时退出码传回：远端 links.tsv 有坏行，iex 方式退出码 1
-test('第 2 层：子安装失败时退出码传回', { skip: SKIP_NO_PWSH }, () => {
+test('第 2 层：子安装失败时退出码传回', { skip: SKIP_PIPE }, () => {
   const { tmp, repo, home, remote } = setupPipe();
   const linksPath = path.join(remote, 'links.tsv');
   let raw = readFileSync(linksPath, 'utf8');
@@ -888,7 +925,7 @@ test('第 2 层：子安装失败时退出码传回', { skip: SKIP_NO_PWSH }, ()
 
 // 30.8 更新已有仓库失败时只警告、继续安装：远端历史被重写后 git pull --ff-only
 //      失败，安装照常成功（退出码 0）
-test('第 2 层：更新已有仓库失败时只警告并继续安装', { skip: SKIP_NO_PWSH }, () => {
+test('第 2 层：更新已有仓库失败时只警告并继续安装', { skip: SKIP_PIPE }, () => {
   const { tmp, repo, home, remote } = setupPipe();
   const r1 = runPipeInstall(tmp, repo, home);
   assertPipeInstalled(r1, home);
@@ -942,6 +979,105 @@ test('第 2 层：-LinkOnly 时字体步骤被跳过', { skip: SKIP_NO_PWSH }, (
   assert.ok(
     !existsSync(path.join(home, 'AppData', 'Local', 'Microsoft', 'Windows', 'Fonts')),
     '-LinkOnly 下不应创建字体目录',
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 环境变量 DEV_CONFIG_SKIP：与 -Skip 等价（逗号分隔），与命令行的 -Skip 合并
+// （环境变量的在前、命令行的在后），一起做校验。三个系统都跑；最后一条在
+// 管道模式下验证，随上面一节一起在 Windows 上跳过。
+// ---------------------------------------------------------------------------
+
+// DEV_CONFIG_SKIP=profile,personal（配 -LinkOnly）：两个步骤都生效——没有存根、
+// 没有本机文件；链接照常建立
+test('第 2 层：DEV_CONFIG_SKIP 与 -Skip 等价', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  const r = installPs1(repo, home, ARGS, { DEV_CONFIG_SKIP: 'profile,personal' });
+  assert.equal(r.status, 0, `install.ps1 失败:\n${r.stdout}${r.stderr}`);
+  assert.ok(!existsSync(stubPath(home)), 'DEV_CONFIG_SKIP=profile 应生效：不应创建存根');
+  for (const rel of [
+    path.join('.config', 'git', 'os.conf'),
+    path.join('.config', 'git', 'identity.conf'),
+    path.join('.config', 'git', 'local.conf'),
+    path.join('.config', 'powershell', 'local.ps1'),
+  ]) {
+    assert.ok(!existsSync(path.join(home, rel)), `DEV_CONFIG_SKIP=personal 应生效：不应生成 ${rel}`);
+  }
+  assert.ok(
+    lstatSync(path.join(home, '.config', 'git')).isSymbolicLink(),
+    '.config/git 的链接应照常建立',
+  );
+  assert.ok(
+    lstatSync(path.join(home, '.config', 'mise')).isSymbolicLink(),
+    '.config/mise 的链接应照常建立',
+  );
+});
+
+// 环境变量里的步骤与命令行 -Skip 合并：环境变量给 personal，命令行给 profile，
+// 两者都生效（都没有生成）
+test('第 2 层：DEV_CONFIG_SKIP 与命令行 -Skip 合并', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  const r = installPs1(repo, home, ['-Skip', 'profile'], { DEV_CONFIG_SKIP: 'personal' });
+  assert.equal(r.status, 0, `install.ps1 失败:\n${r.stdout}${r.stderr}`);
+  assert.ok(!existsSync(stubPath(home)), '命令行 -Skip profile 应生效：不应创建存根');
+  assert.ok(
+    !existsSync(path.join(home, '.config', 'git', 'os.conf')),
+    '环境变量 DEV_CONFIG_SKIP=personal 应生效：不应生成 os.conf',
+  );
+  assert.ok(
+    lstatSync(path.join(home, '.config', 'git')).isSymbolicLink(),
+    '.config/git 的链接应照常建立',
+  );
+});
+
+// 环境变量里是不支持的值：退出码 1，stderr 含「不支持的值」，home 保持为空
+test('第 2 层：DEV_CONFIG_SKIP 含不支持的值时报错', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  const r = installPs1(repo, home, [], { DEV_CONFIG_SKIP: 'bogus' });
+  assert.equal(r.status, 1, `应以退出码 1 失败:\n${r.stdout}${r.stderr}`);
+  assert.ok(
+    stripAnsi(r.stderr).includes('不支持的值'),
+    `stderr 应包含 不支持的值: ${stripAnsi(r.stderr)}`,
+  );
+  assert.deepEqual(readdirSync(home), [], 'home 目录应保持为空');
+});
+
+// 环境变量里有空元素：退出码 1，stderr 含「含有空值」
+test('第 2 层：DEV_CONFIG_SKIP 含空元素时报错', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  const r = installPs1(repo, home, [], { DEV_CONFIG_SKIP: 'profile,,personal' });
+  assert.equal(r.status, 1, `应以退出码 1 失败:\n${r.stdout}${r.stderr}`);
+  assert.ok(
+    stripAnsi(r.stderr).includes('含有空值'),
+    `stderr 应包含 含有空值: ${stripAnsi(r.stderr)}`,
+  );
+});
+
+// 环境变量与 -LinkOnly 同时给、步骤重叠（font 也在 -LinkOnly 的跳过集合里）：
+// 重复的步骤不报错，安装照常成功
+test('第 2 层：DEV_CONFIG_SKIP 与 -LinkOnly 步骤重叠不报错', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  const r = installPs1(repo, home, ARGS, { DEV_CONFIG_SKIP: 'font' });
+  assert.equal(r.status, 0, `install.ps1 失败（重复步骤不应报错）:\n${r.stdout}${r.stderr}`);
+  assert.ok(
+    lstatSync(path.join(home, '.config', 'git')).isSymbolicLink(),
+    '.config/git 的链接应照常建立',
+  );
+});
+
+// 管道模式下 DEV_CONFIG_SKIP 生效：安装成功、存根存在（profile 没被跳过）、
+// personal 的本机文件没有生成（Windows 上随管道模式一节一起跳过）
+test('第 2 层：DEV_CONFIG_SKIP 在管道模式下生效', { skip: SKIP_PIPE }, () => {
+  const { tmp, repo, home } = setupPipe();
+  const r = runPipeInstall(tmp, repo, home, { DEV_CONFIG_SKIP: 'personal' });
+  assertPipeInstalled(r, home);
+  assert.ok(
+    !existsSync(path.join(home, '.config', 'git', 'os.conf')),
+    'personal 被跳过时不应生成 os.conf',
+  );
+  assert.ok(
+    !existsSync(path.join(home, '.config', 'git', 'identity.conf')),
+    'personal 被跳过时不应生成 identity.conf',
   );
 });
 
