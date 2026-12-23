@@ -16,10 +16,10 @@
 #   没有在 macOS 的 CI 上跑过。所以合并成一个 all-tiers (macos-15)：一次运行
 #   只排一个 macOS 任务，抢到 runner 就把三层都跑完；仍可能被取消，那不代表
 #   测试失败。
-#   macOS runner 没有 PowerShell，PowerShell 相关检查自动跳过，属正常情况；
-#   tests/link-ps.test.mjs、tests/install-ps.test.mjs 与 tests/steps-ps.test.mjs
-#   （install.ps1 的 $PROFILE 接入、本机文件生成与各步骤函数单元测试）在
-#   没有 pwsh 的 runner 上也自动跳过。
+#   macos-15 的 runner 预装 PowerShell，PowerShell 相关的检查在 macOS 上照常
+#   运行；tests/link-ps.test.mjs、tests/install-ps.test.mjs 与
+#   tests/steps-ps.test.mjs（install.ps1 的 $PROFILE 接入、本机文件生成与各
+#   步骤函数单元测试）在没有 pwsh 的 runner 上自动跳过。
 #
 # 任务 1 static-and-link: 第 1 层静态检查 + 第 2 层隔离链接测试。
 #   ubuntu 需要补装 zsh（shellcheck 预装）；Windows 的 pwsh 与
