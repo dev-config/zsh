@@ -106,6 +106,10 @@ $script:FontVersion = 'v7.9'
 $script:FontArchiveName = 'MapleMono-NF-CN.zip'
 $script:FontUrl = 'https://github.com/subframe7536/maple-font/releases/download/v7.9/MapleMono-NF-CN.zip'
 $script:FontSha256 = 'af913b6322905348b3f50e4397fedc35b3a880db5effcce7969003051dcd3e94'
+# 联网操作失败后的重试：数组长度是最多重试的次数，元素是每次重试前等待的
+# 秒数。外部服务的偶发故障（例如 PowerShell Gallery 的 CDN 返回 HTTP 500）
+# 不该让整个安装失败。
+$script:RetryDelaysSeconds = @(3, 6)
 # 压缩包里要安装的四个标准字重 -> 注册表里的值名（Windows 的约定：<字体全名> (TrueType)，
 # Regular 这一面只用族名）
 $script:FontFiles = [ordered]@{
@@ -192,6 +196,40 @@ function Write-DevPlan {
 function Write-DevWarn {
     param([string]$Message)
     [Console]::Error.WriteLine("WARNING: $Message")
+}
+
+function Wait-DevRetry {
+    # 有副作用的等待原语（单元测试里会被替身替换）。
+    param([int]$Seconds)
+    Start-Sleep -Seconds $Seconds
+}
+
+function Invoke-DevRetry {
+    # 执行一个联网操作（ScriptBlock），失败时按 $script:RetryDelaysSeconds 有限
+    # 次重试：操作抛出错误就等对应的秒数再试，次数用完仍失败则把最后一次的
+    # 错误原样抛出。ScriptBlock 的输出原样返回。
+    # 只包装联网的那一个动作：校验（例如字体包的 SHA256）在重试之外，校验
+    # 失败不会被重试。
+    param(
+        [Parameter(Mandatory = $true)][scriptblock]$ScriptBlock,
+        [Parameter(Mandatory = $true)][string]$Operation
+    )
+    $attempt = 0
+    while ($true) {
+        try {
+            & $ScriptBlock
+            return
+        } catch {
+            $retries = $script:RetryDelaysSeconds.Count
+            if ($attempt -ge $retries) {
+                throw
+            }
+            $delay = $script:RetryDelaysSeconds[$attempt]
+            Write-DevWarn ('{0}失败，{1} 秒后重试（第 {2}/{3} 次）: {4}' -f $Operation, $delay, ($attempt + 1), $retries, $_.Exception.Message)
+            Wait-DevRetry -Seconds $delay
+            $attempt++
+        }
+    }
 }
 
 function Write-DevFatal {
@@ -1045,7 +1083,7 @@ function Add-DevFont {
         if ([string]::IsNullOrEmpty($ArchivePath)) {
             # 没有本地包：下载到自己的临时目录
             $ArchivePath = Join-Path $workDir $script:FontArchiveName
-            Save-DevDownload -Url $script:FontUrl -OutFile $ArchivePath
+            Invoke-DevRetry -Operation '下载字体包' -ScriptBlock { Save-DevDownload -Url $script:FontUrl -OutFile $ArchivePath }
         }
 
         if (-not (Test-Path -LiteralPath $ArchivePath -PathType Leaf)) {
@@ -1286,12 +1324,19 @@ function Get-DevMisePath {
     return ''
 }
 
+function Get-DevMiseInstallerScript {
+    # 有副作用的下载原语（单元测试里会被替身替换）：mise 官方 Windows 安装
+    # 脚本的文本。
+    param()
+    [string](Invoke-RestMethod -Uri 'https://mise.run/powershell')
+}
+
 function Install-DevMiseFromScript {
     # 有副作用的安装原语（单元测试里会被替身替换）：mise 官方的 Windows 安装
     # 脚本。用 [scriptblock]::Create 执行它，而不是 Invoke-Expression
-    # （PSScriptAnalyzer 对后者告警）。
+    # （PSScriptAnalyzer 对后者告警）。获取脚本文本是联网的，带重试。
     param([string]$InstallPath, [bool]$ModifyPath)
-    $installerText = [string](Invoke-RestMethod -Uri 'https://mise.run/powershell')
+    $installerText = [string](Invoke-DevRetry -Operation '获取 mise 安装脚本' -ScriptBlock { Get-DevMiseInstallerScript })
     $env:MISE_INSTALL_PATH = $InstallPath
     $env:MISE_INSTALL_MODIFY_PATH = if ($ModifyPath) { '1' } else { '0' }
     $env:MISE_INSTALL_HELP = '0'
@@ -1402,7 +1447,7 @@ function Add-DevPsfzf {
         Write-DevPlan 'Install-PSResource PSFzf -Scope CurrentUser（PowerShell 的 fzf 补全）'
         return
     }
-    Install-DevPsfzfFromGallery
+    Invoke-DevRetry -Operation '安装 PSFzf 模块' -ScriptBlock { Install-DevPsfzfFromGallery }
     Write-DevInfo '已安装 PSFzf 模块'
 }
 

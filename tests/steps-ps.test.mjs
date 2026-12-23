@@ -1024,3 +1024,250 @@ Add-DevTerminal
     assert.ok(!existsSync(log), '-LinkOnly 下假 winget 不应被调用');
   }
 });
+
+// ---------------------------------------------------------------------------
+// 联网重试：Invoke-DevRetry / Wait-DevRetry，以及三个调用点（module / font / mise）
+//
+// 测试里把 Wait-DevRetry 替换成只记录秒数的替身，不真的等待；重试警告走
+// Write-DevWarn（stderr，每条一行 WARNING: 前缀），直接从 r.stderr 里数。
+// ---------------------------------------------------------------------------
+
+// 从 stderr 里取警告行（Write-DevWarn 每条一行，WARNING: 前缀）
+function warningLines(stderr) {
+  return stderr.split('\n').filter((l) => l.startsWith('WARNING:'));
+}
+
+// 替身 Wait-DevRetry：只记录收到的秒数
+const WAIT_STUB = `
+$script:Waits = [System.Collections.Generic.List[string]]::new()
+function Wait-DevRetry { param([int]$Seconds) $script:Waits.Add("wait|$Seconds") }
+`;
+
+// 重试：一次成功时不告警不等待
+test('重试：一次成功时不告警不等待', { skip: SKIP_NO_PWSH }, () => {
+  const { repo, home } = setup();
+  const body = libPreamble(repo, home, `
+${WAIT_STUB}
+Invoke-DevRetry -Operation '测试操作' -ScriptBlock { Write-Output 'ok' }
+Write-Output ('RESULT ' + (@{ waits = $script:Waits } | ConvertTo-Json -Compress))
+`);
+  const r = runLibrary(repo, home, body);
+  assert.equal(r.status, 0, `runLibrary 失败:\n${r.stdout}${r.stderr}`);
+  assert.equal(r.stderr, '', '一次成功时 stderr 应为空');
+  assert.ok(r.stdout.includes('ok'), `stdout 应包含 ScriptBlock 的输出:\n${r.stdout}`);
+  assert.equal(parseResult(r.stdout).waits.length, 0, '等待替身不应被调用');
+});
+
+// 重试：失败两次后成功（替身前两次抛错、第三次成功）
+test('重试：失败两次后成功', { skip: SKIP_NO_PWSH }, () => {
+  const { repo, home } = setup();
+  const body = libPreamble(repo, home, `
+${WAIT_STUB}
+$script:Attempts = 0
+function FlakyOp {
+    param()
+    $script:Attempts++
+    if ($script:Attempts -eq 1) { throw 'boom 1' }
+    if ($script:Attempts -eq 2) { throw 'boom 2' }
+    Write-Output '第三次成功'
+}
+Invoke-DevRetry -Operation '测试操作' -ScriptBlock { FlakyOp }
+Write-Output ('RESULT ' + (@{ attempts = $script:Attempts; waits = $script:Waits } | ConvertTo-Json -Compress))
+`);
+  const r = runLibrary(repo, home, body);
+  assert.equal(r.status, 0, `runLibrary 失败:\n${r.stdout}${r.stderr}`);
+  const result = parseResult(r.stdout);
+  assert.equal(result.attempts, 3, '应一共尝试 3 次');
+  assert.ok(r.stdout.includes('第三次成功'), `整体应成功:\n${r.stdout}`);
+  // stderr 恰好两条重试警告：分别写「第 1/2 次」「第 2/2 次」，并带上错误信息
+  const warnings = warningLines(r.stderr);
+  assert.equal(warnings.length, 2, `应恰好两条重试警告:\n${r.stderr}`);
+  assert.ok(
+    warnings[0].includes('第 1/2 次') && warnings[0].includes('boom 1'),
+    `第一条警告应对应第一次失败:\n${warnings[0]}`,
+  );
+  assert.ok(
+    warnings[1].includes('第 2/2 次') && warnings[1].includes('boom 2'),
+    `第二条警告应对应第二次失败:\n${warnings[1]}`,
+  );
+  // 等待替身依次收到 3、6
+  assert.deepEqual(result.waits, ['wait|3', 'wait|6'], '等待替身应依次收到 3、6');
+});
+
+// 重试：一直失败时只重试两次并抛出最后的错误（每次的错误信息不同）
+test('重试：一直失败时只重试两次并抛出最后的错误', { skip: SKIP_NO_PWSH }, () => {
+  const { repo, home } = setup();
+  const body = libPreamble(repo, home, `
+${WAIT_STUB}
+$script:Attempts = 0
+function AlwaysFails {
+    param()
+    $script:Attempts++
+    throw ('fail ' + $script:Attempts)
+}
+try {
+    Invoke-DevRetry -Operation '测试操作' -ScriptBlock { AlwaysFails }
+    Write-Output 'RESULT NO_ERROR'
+} catch {
+    Write-Output ('RESULT ' + (@{ caught = $_.Exception.Message; attempts = $script:Attempts; waits = $script:Waits } | ConvertTo-Json -Compress))
+}
+`);
+  const r = runLibrary(repo, home, body);
+  assert.equal(r.status, 0, `runLibrary 失败:\n${r.stdout}${r.stderr}`);
+  const result = parseResult(r.stdout);
+  assert.equal(result.attempts, 3, '应一共尝试 3 次（1 次原始调用 + 2 次重试）');
+  assert.deepEqual(result.waits, ['wait|3', 'wait|6'], '等待替身应依次收到 3、6');
+  assert.ok(
+    result.caught.includes('fail 3') && !result.caught.includes('fail 1'),
+    `最终抛出的应是第三次（最后一次）的错误信息: ${result.caught}`,
+  );
+});
+
+// 重试：ScriptBlock 的输出原样返回
+test('重试：ScriptBlock 的输出原样返回', { skip: SKIP_NO_PWSH }, () => {
+  const { repo, home } = setup();
+  const body = libPreamble(repo, home, `
+${WAIT_STUB}
+$out = Invoke-DevRetry -Operation '测试操作' -ScriptBlock { Write-Output 'payload-value' }
+Write-Output ('RESULT ' + (@{ out = $out; waits = $script:Waits } | ConvertTo-Json -Compress))
+`);
+  const r = runLibrary(repo, home, body);
+  assert.equal(r.status, 0, `runLibrary 失败:\n${r.stdout}${r.stderr}`);
+  const result = parseResult(r.stdout);
+  assert.equal(result.out, 'payload-value', 'Invoke-DevRetry 的返回值应是 ScriptBlock 的输出');
+  assert.equal(result.waits.length, 0, '一次成功不应等待');
+});
+
+// 步骤 module：Add-DevPsfzf 里的 Install-DevPsfzfFromGallery 失败一次后重试成功
+test('步骤 module：安装 PSFzf 失败一次后重试成功', { skip: SKIP_NO_PWSH }, () => {
+  const { repo, home } = setup();
+  const body = libPreamble(repo, home, `
+${WAIT_STUB}
+$script:Calls = [System.Collections.Generic.List[string]]::new()
+$script:Attempts = 0
+function Test-DevPsfzfInstalled { param() return $false }
+function Install-DevPsfzfFromGallery {
+    $script:Attempts++
+    $script:Calls.Add('install')
+    if ($script:Attempts -eq 1) { throw 'HTTP 500' }
+}
+Add-DevPsfzf
+Write-Output ('RESULT ' + (@{ calls = $script:Calls; attempts = $script:Attempts; waits = $script:Waits } | ConvertTo-Json -Compress))
+`);
+  const r = runLibrary(repo, home, body);
+  assert.equal(r.status, 0, `runLibrary 失败:\n${r.stdout}${r.stderr}`);
+  const result = parseResult(r.stdout);
+  assert.equal(result.calls.filter((c) => c === 'install').length, 2, 'install 应恰好被调用 2 次');
+  assert.deepEqual(result.waits, ['wait|3'], '应等待 3 秒');
+  assert.ok(r.stdout.includes('已安装 PSFzf 模块'), `Add-DevPsfzf 应成功结束:\n${r.stdout}`);
+  const warnings = warningLines(r.stderr);
+  assert.equal(warnings.length, 1, `应恰好一条重试警告:\n${r.stderr}`);
+  assert.ok(
+    warnings[0].includes('安装 PSFzf 模块') && warnings[0].includes('第 1/2 次'),
+    `重试警告应写明操作与次数:\n${warnings[0]}`,
+  );
+});
+
+// 步骤 font：Add-DevFont 里的 Save-DevDownload 失败一次后重试成功
+// （照现有字体用例的做法：先 makeZip 造一个真包，替身第二次调用时复制过去）
+test('步骤 font：下载失败一次后重试成功', { skip: SKIP_FONT }, () => {
+  const { tmp, repo, home } = setup();
+  const zip = path.join(tmp, 'font-source.zip');
+  const sha = makeZip(zip, FONT_FILES);
+  const fontDir = path.join(tmp, 'fonts');
+  const body = libPreamble(repo, home, `
+${WAIT_STUB}
+$script:Attempts = 0
+function Save-DevDownload {
+    param([string]$Url, [string]$OutFile)
+    $script:Attempts++
+    if ($script:Attempts -eq 1) { throw 'HTTP 500' }
+    Copy-Item -LiteralPath '${zip}' -Destination $OutFile
+}
+Add-DevFont -FontDir '${fontDir}' -ExpectedSha256 '${sha}'
+Write-Output ('RESULT ' + (@{ attempts = $script:Attempts; waits = $script:Waits } | ConvertTo-Json -Compress))
+`);
+  const r = runLibrary(repo, home, body);
+  assert.equal(r.status, 0, `runLibrary 失败:\n${r.stdout}${r.stderr}`);
+  const result = parseResult(r.stdout);
+  assert.equal(result.attempts, 2, 'Save-DevDownload 应被调用 2 次');
+  assert.deepEqual(result.waits, ['wait|3'], '应等待 3 秒');
+  // 字体照常被装上：四个文件都在 FontDir，内容来自压缩包
+  for (const f of FONT_FILES) {
+    assert.ok(existsSync(path.join(fontDir, f)), `应安装 ${f}`);
+    assert.equal(
+      readFileSync(path.join(fontDir, f), 'utf8'),
+      ZIP_CONTENT_PREFIX + f,
+      `${f} 的内容应来自压缩包`,
+    );
+  }
+  const warnings = warningLines(r.stderr);
+  assert.equal(warnings.length, 1, `应恰好一条重试警告:\n${r.stderr}`);
+  assert.ok(
+    warnings[0].includes('下载字体包') && warnings[0].includes('第 1/2 次'),
+    `重试警告应写明操作与次数:\n${warnings[0]}`,
+  );
+});
+
+// 步骤 font：SHA256 校验失败不重试下载（校验在重试之外）
+test('步骤 font：校验失败不重试下载', { skip: SKIP_FONT }, () => {
+  const { tmp, repo, home } = setup();
+  const zip = path.join(tmp, 'font-bad.zip');
+  makeZip(zip, FONT_FILES); // 内容与期望的 SHA256（全 0）不符
+  const fontDir = path.join(tmp, 'fonts');
+  const body = libPreamble(repo, home, `
+${WAIT_STUB}
+$script:Downloads = 0
+function Save-DevDownload {
+    param([string]$Url, [string]$OutFile)
+    $script:Downloads++
+    Copy-Item -LiteralPath '${zip}' -Destination $OutFile
+}
+try {
+    Add-DevFont -FontDir '${fontDir}' -ExpectedSha256 '${'0'.repeat(64)}'
+    Write-Output ('RESULT ' + (@{ caught = ''; downloads = $script:Downloads; waits = $script:Waits } | ConvertTo-Json -Compress))
+} catch {
+    Write-Output ('RESULT ' + (@{ caught = $_.Exception.Message; downloads = $script:Downloads; waits = $script:Waits } | ConvertTo-Json -Compress))
+}
+`);
+  const r = runLibrary(repo, home, body);
+  assert.equal(r.status, 0, `runLibrary 失败:\n${r.stdout}${r.stderr}`);
+  const result = parseResult(r.stdout);
+  assert.ok(result.caught.includes('校验失败'), `异常消息应含「校验失败」: ${result.caught}`);
+  assert.equal(result.downloads, 1, 'Save-DevDownload 应只被调用一次');
+  assert.deepEqual(result.waits, [], '等待替身不应被调用');
+  assert.equal(warningLines(r.stderr).length, 0, '不应有任何重试警告');
+});
+
+// 步骤 mise：Install-DevMiseFromScript 里获取安装脚本失败一次后重试成功
+// （Get-DevMiseInstallerScript 替身第二次返回一段假安装脚本文本：在
+// $env:MISE_INSTALL_PATH 创建一个文件）
+test('步骤 mise：获取安装脚本失败一次后重试成功', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  const target = path.join(tmp, 'mise.exe');
+  const body = libPreamble(repo, home, `
+${WAIT_STUB}
+$script:Attempts = 0
+function Get-DevMiseInstallerScript {
+    $script:Attempts++
+    if ($script:Attempts -eq 1) { throw 'HTTP 500' }
+    Write-Output ('Set-Content -LiteralPath $env:MISE_INSTALL_PATH -Value ''fake mise installer''')
+}
+Install-DevMiseFromScript -InstallPath '${target}' -ModifyPath $true
+Write-Output ('RESULT ' + (@{ attempts = $script:Attempts; waits = $script:Waits } | ConvertTo-Json -Compress))
+`);
+  const r = runLibrary(repo, home, body);
+  assert.equal(r.status, 0, `runLibrary 失败:\n${r.stdout}${r.stderr}`);
+  const result = parseResult(r.stdout);
+  assert.equal(result.attempts, 2, 'Get-DevMiseInstallerScript 应被调用 2 次');
+  assert.deepEqual(result.waits, ['wait|3'], '应等待 3 秒');
+  assert.ok(existsSync(target), '假安装脚本应创建 $env:MISE_INSTALL_PATH 指向的文件');
+  // Set-Content 会补一个结尾换行，比较时去掉
+  assert.equal(readFileSync(target, 'utf8').trim(), 'fake mise installer', '文件内容应来自假安装脚本');
+  const warnings = warningLines(r.stderr);
+  assert.equal(warnings.length, 1, `应恰好一条重试警告:\n${r.stderr}`);
+  assert.ok(
+    warnings[0].includes('获取 mise 安装脚本') && warnings[0].includes('第 1/2 次'),
+    `重试警告应写明操作与次数:\n${warnings[0]}`,
+  );
+});
