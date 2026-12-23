@@ -253,6 +253,44 @@ function ConvertTo-DevAbsolutePath {
     $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
 }
 
+# 用于比较的路径：绝对路径；Windows 上再把已经存在的路径展开成系统使用的
+# 长路径名（8.3 短路径名 → 长名）。
+# ▸ 原因: 同一个目录可以有多种写法。C:\Users\NAME~1\a 与 C:\Users\name\a
+#   指向同一个目录，而 -Home 参数、$PSCommandPath、junction 记录下来的
+#   目标各用一种写法。直接比较字符串会把同一个目录判成两个，让「安装
+#   目标不能是仓库目录」「这个链接是不是本脚本建的」这类判断失效。
+# ▸ 只用于比较；真正用来创建、移动、删除的路径仍用 ConvertTo-DevAbsolutePath。
+#   （还没有展开的写法指向的是同一个目录，用它建链接、移动、删除同样有效。）
+# ▸ 还不存在的路径保持原样（GetLongPathNameW 只认已经存在的路径）。
+# ▸ 实现说明: GetLongPathNameW 需要的缓冲区长度可以先用空缓冲区问出来，
+#   但「传 $null 缓冲区」的写法无法在非 Windows 环境实测，这里先给一个
+#   4K 的缓冲区（远超一般路径长度），返回值是需要的长度、比缓冲区容量
+#   大时按它重试一次；调用失败（返回 0）就退回未展开的绝对路径。
+function Get-DevNormalizedPath {
+    param([string]$Path)
+    $full = ConvertTo-DevAbsolutePath -Path $Path
+    if (-not $IsWindows -or -not (Test-Path -LiteralPath $full)) {
+        return $full
+    }
+    if (-not ('DevConfig.NativePath' -as [type])) {
+        Add-Type -Namespace DevConfig -Name NativePath -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+public static extern uint GetLongPathNameW(string lpszShortPath, System.Text.StringBuilder lpszLongPath, uint cchBuffer);
+'@
+    }
+    $buffer = [System.Text.StringBuilder]::new(4096)
+    $length = [DevConfig.NativePath]::GetLongPathNameW($full, $buffer, [uint32]$buffer.Capacity)
+    if ($length -gt $buffer.Capacity) {
+        # 需要的长度超过缓冲区（返回值含结尾的空字符）：按它重试一次
+        $buffer = [System.Text.StringBuilder]::new([int]$length + 1)
+        $length = [DevConfig.NativePath]::GetLongPathNameW($full, $buffer, [uint32]$buffer.Capacity)
+    }
+    if ($length -eq 0 -or $length -gt $buffer.Capacity) {
+        return $full
+    }
+    return $buffer.ToString()
+}
+
 # 取路径对应的条目，不存在时返回 $null。
 function Get-DevItem {
     param([string]$Path)
@@ -265,14 +303,15 @@ function Test-DevEntryPresent {
     $null -ne (Get-DevItem -Path $Path)
 }
 
-# 取链接指向的目标（绝对路径、去掉 \\?\ 前缀）；不是链接或取不到目标时返回 $null。
+# 取链接指向的目标（绝对路径、去掉 \\?\ 前缀，再经 Get-DevNormalizedPath
+# 展开成用于比较的形式）；不是链接或取不到目标时返回 $null。
 function Get-DevLinkTarget {
     param([string]$Path)
     $item = Get-DevItem -Path $Path
     if ($null -eq $item) { return $null }
     if ([string]::IsNullOrEmpty($item.LinkType)) { return $null }
     if ([string]::IsNullOrEmpty($item.LinkTarget)) { return $null }
-    [IO.Path]::GetFullPath(($item.LinkTarget -replace '^\\\\\?\\', ''))
+    Get-DevNormalizedPath -Path ([IO.Path]::GetFullPath(($item.LinkTarget -replace '^\\\\\?\\', '')))
 }
 
 # 建立链接：Windows 上建目录 junction，其它平台建符号链接（仅供测试）。
@@ -417,8 +456,9 @@ function Import-DevManifest {
             # 目标路径不能是仓库目录本身或它的上级目录：否则建链接会把整个
             # 仓库改名备份、在原位留下悬空链接。必须发生在任何链接被建立
             # 之前（这里还在收集阶段，校验不过就不会建出任何链接）。
+            # $dstAbs 只用于与 $script:RepoRoot 比较，按比较用的形式展开。
             $sep = [IO.Path]::DirectorySeparatorChar
-            $dstAbs = ConvertTo-DevAbsolutePath -Path (Join-Path $script:InstallHome $fDst.Replace('/', $sep))
+            $dstAbs = Get-DevNormalizedPath -Path (Join-Path $script:InstallHome $fDst.Replace('/', $sep))
             if ($dstAbs -eq $script:RepoRoot -or $script:RepoRoot.StartsWith($dstAbs + $sep, [StringComparison]::OrdinalIgnoreCase)) {
                 Write-DevFatal "links.tsv 第 $lineNo 行: 目标路径不能是仓库目录本身或它的上级目录: $fDst"
             }
@@ -456,8 +496,10 @@ function Add-DevLink {
         [string]$TargetHome = $script:InstallHome
     )
 
-    # 源与目标的绝对路径（目标路径里的 / 统一换成本平台的目录分隔符）
-    $sourceAbs = ConvertTo-DevAbsolutePath -Path (Join-Path $script:RepoRoot $Row.Src)
+    # 源与目标的绝对路径（目标路径里的 / 统一换成本平台的目录分隔符）。
+    # $sourceAbs 既要与链接记录的目标比较，也要在新建链接时作为目标使用，
+    # 用比较用的形式（长路径名）保证两种写法指向同一个目录时判断一致。
+    $sourceAbs = Get-DevNormalizedPath -Path (Join-Path $script:RepoRoot $Row.Src)
     $dstNative = $Row.Dst.Replace('/', [IO.Path]::DirectorySeparatorChar)
     $target = ConvertTo-DevAbsolutePath -Path (Join-Path $TargetHome $dstNative)
 
@@ -522,7 +564,9 @@ function Remove-DevLink {
     )
 
     foreach ($row in $Rows) {
-        $sourceAbs = ConvertTo-DevAbsolutePath -Path (Join-Path $script:RepoRoot $row.Src)
+        # $sourceAbs 只用于与链接记录的目标比较，按比较用的形式展开
+        # （junction 记录的是系统使用的长路径名，RepoRoot 可能是 8.3 短路径写法）
+        $sourceAbs = Get-DevNormalizedPath -Path (Join-Path $script:RepoRoot $row.Src)
         $dstNative = $row.Dst.Replace('/', [IO.Path]::DirectorySeparatorChar)
         $target = ConvertTo-DevAbsolutePath -Path (Join-Path $TargetHome $dstNative)
         $removed = $false
@@ -1538,7 +1582,10 @@ function Main {
         if (-not [string]::IsNullOrEmpty($dirItem.LinkType)) {
             $dir = $dirItem.ResolveLinkTarget($true).FullName
         }
-        $script:RepoRoot = $dir -replace '^\\\\\?\\', ''
+        # 仓库根目录按比较用的形式展开（解析完链接之后）：它与 -Home 给出的
+        # $script:InstallHome 要做「不能是仓库目录本身」的相等比较，两边写法
+        # 必须一致（脚本经链接访问时 PowerShell 给的可能是另一种写法）。
+        $script:RepoRoot = Get-DevNormalizedPath -Path ($dir -replace '^\\\\\?\\', '')
         $manifestPath = Join-Path $script:RepoRoot 'links.tsv'
     }
     if ([string]::IsNullOrEmpty($manifestPath) -or -not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
@@ -1548,13 +1595,15 @@ function Main {
 
     # 安装目标目录：默认 $HOME；相对路径按当前目录转绝对路径。
     # -Home 的值把下一个选项误当成值绑定进来时（以 - 开头）直接报错。
+    # 目标目录按比较用的形式展开（Windows 上把 8.3 短路径写法换成长名）：
+    # 它要与 $script:RepoRoot 比较，之后由它拼出的链接目标也是同一种形式。
     if (-not [string]::IsNullOrEmpty($script:OptHome) -and $script:OptHome.StartsWith('-')) {
         Write-DevFatal '选项 -Home 需要一个参数'
     }
     if ([string]::IsNullOrEmpty($script:OptHome)) {
-        $script:InstallHome = ConvertTo-DevAbsolutePath -Path $HOME
+        $script:InstallHome = Get-DevNormalizedPath -Path $HOME
     } else {
-        $script:InstallHome = ConvertTo-DevAbsolutePath -Path $script:OptHome
+        $script:InstallHome = Get-DevNormalizedPath -Path $script:OptHome
     }
     if ($script:InstallHome -eq $script:RepoRoot) {
         Write-DevFatal '安装目标目录不能是仓库目录本身'
