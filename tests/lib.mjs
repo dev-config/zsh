@@ -174,18 +174,26 @@ export function expectedLocalAppData(home) {
 //   - 环境变量 = installEnv(home, extraEnv)（见下：hermetic + pwsh 状态目录
 //     重定向 + Windows 上不把 USERPROFILE 指到 home；后者还带一道结构性的
 //     保险——win32 上默认给 DEV_CONFIG_SKIP 追加 font,mise,tools，防止不带
-//     -LinkOnly、也没有显式跳过的测试在 Windows 上触发真实的下载与安装）；
+//     -LinkOnly、也没有显式跳过的测试在 Windows 上触发真实的下载与安装；
+//     个别测试需要收窄这份默认跳过集合时用第 5 个参数 options.windowsSkip）；
+//   - options.windowsSkip：仅 Windows 生效，默认 ['font', 'mise', 'tools']，
+//     传 [] 表示一个都不追加。个别测试需要在 Windows 上离线跑字体步骤时
+//     （如字体包校验失败分支：校验发生在任何文件被安装之前，不联网、不写
+//     注册表），用它把 font 从默认跳过的步骤里去掉，同时保留其它会联网的
+//     步骤（mise、tools）。
 //   - 工作目录 = 仓库副本和 home 所在的临时目录（不能是仓库副本里面）。
-export function installPs1(repoCopy, home, args = [], extraEnv = {}) {
+export function installPs1(repoCopy, home, args = [], extraEnv = {}, options = {}) {
   // 结构性保险（仅 Windows）：给 DEV_CONFIG_SKIP 默认追加 font,mise,tools，
   // 测试经 extraEnv 自己给了 DEV_CONFIG_SKIP 时与之合并（环境变量的取值排在
   // 前面，install.ps1 里两处来源合并后一起校验）。这样即使以后有人写了不带
   // -LinkOnly、也没有显式跳过的测试，也不会在 Windows 上触发真实的下载与
   // 安装（字体包、mise 官方安装脚本、mise install 全部工具都要联网）。
+  // 个别测试需要离线跑字体步骤时，用 options.windowsSkip 把 font 从这份默认
+  // 集合里去掉、同时保留其它会联网的步骤；传 [] 表示不追加。
   // 非 Windows 不追加：Linux 容器里的假 mise 用例要靠 tools 步骤执行。
   let envExtra = extraEnv;
   if (process.platform === 'win32') {
-    const skip = ['font', 'mise', 'tools'];
+    const skip = [...(options.windowsSkip ?? ['font', 'mise', 'tools'])];
     const given = extraEnv.DEV_CONFIG_SKIP;
     if (given !== undefined) skip.unshift(...given.split(','));
     envExtra = { ...extraEnv, DEV_CONFIG_SKIP: skip.join(',') };

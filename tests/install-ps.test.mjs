@@ -961,7 +961,17 @@ test('第 2 层：字体包校验失败时整个安装失败', { skip: SKIP_ZIP 
   const { tmp, repo, home } = setup();
   const zip = path.join(tmp, 'fake-font.zip');
   makeZip(zip, ['whatever.txt']);
-  const r = installPs1(repo, home, ['-Skip', 'policy,mise,tools,module,hook,personal', '-FontArchive', zip]);
+  // windowsSkip 收窄为 ['mise', 'tools']：这条测试要在 Windows 上离线跑字体
+  // 步骤（校验发生在任何文件被安装之前，不联网、不写注册表），lib.mjs 默认
+  // 追加到 DEV_CONFIG_SKIP 的 font 会把字体步骤整个跳过、校验根本不发生；
+  // mise 与 tools 仍会联网，保持默认跳过。
+  const r = installPs1(
+    repo,
+    home,
+    ['-Skip', 'policy,mise,tools,module,hook,personal', '-FontArchive', zip],
+    {},
+    { windowsSkip: ['mise', 'tools'] },
+  );
   assert.equal(r.status, 1, `应以退出码 1 失败:\n${r.stdout}${r.stderr}`);
   assert.ok(
     stripAnsi(r.stderr).includes('校验失败'),
