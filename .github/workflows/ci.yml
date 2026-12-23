@@ -9,15 +9,16 @@
 #   1. all-tiers (macos-15)：arm64 上跑完三层。arm64 runner 容量紧张，
 #      实测排队约 15 分钟仍没分到 runner 的任务会被平台取消，那不代表测试
 #      失败。static-and-link 与 install 原本在 macOS 上各排一个任务，定义
-#      完全相同，排不排得上只取决于当时的容量；2026-12-23 一天内 arm64 任务
-#      10 次排队 8 次被容量取消、只排上 2 次。所以合并成一个：一次运行只排
-#      一个 arm64 任务，抢到 runner 就把三层都跑完。
+#      完全相同，排不排得上只取决于当时的容量；2026-12-22 至 12-23 两天里，
+#      arm64 任务一共排队 14 次，9 次被容量取消、只排上 5 次。所以合并成
+#      一个：一次运行只排一个 arm64 任务，抢到 runner 就把三层都跑完。
 #   2. static-and-link (macos-15-intel)：Intel 的 macOS 15 上跑第 1、2 层，
-#      arm64 排不上时的保底（Intel runner 容量充足）。不跑第 3 层：atuin
-#      没有 darwin/amd64 构建。Intel 镜像预装 PowerShell，PowerShell 相关的
-#      检查照常运行；没有预装 shellcheck，而 Homebrew 已不再支持 Intel 版
-#      macOS（源码编译 shellcheck 实测导致任务超时），所以取官方的预编译包；
-#      默认的 Node 是 22，测试用工具缓存里的 Node 24。
+#      arm64 排不上时的保底（Intel 的 runner 通常排得上，2026-12-23 的 3 次
+#      排队里也有 1 次被容量取消）。不跑第 3 层：atuin 没有 darwin/amd64
+#      构建。Intel 镜像预装 PowerShell，PowerShell 相关的检查照常运行；没有
+#      预装 shellcheck，而 Homebrew 已不再支持 Intel 版 macOS（源码编译
+#      shellcheck 实测导致任务超时），所以取官方的预编译包；默认的 Node
+#      是 22，测试用工具缓存里的 Node 24。
 #
 #   两个 macOS 镜像（arm64 的 macos-15 与 Intel 的 macos-15-intel）都预装
 #   PowerShell，PowerShell 相关的检查在 macOS 上照常运行；
