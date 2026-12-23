@@ -1,25 +1,29 @@
 # ==============================================================================
 # CI —— 三层测试
 #
-# macOS 的 runner 标签用 macos-15 而不是 macos-latest：项目目标是 Apple
-#   Silicon 的 macOS，Intel 的 macOS runner 不适合它——Homebrew 已不再支持
-#   Intel 版 macOS（brew install shellcheck 只能源码编译，导致任务超时），
-#   atuin 也没有 x64 构建。选 macos-15 而不是 macos-latest（macOS 26 arm64），
-#   是因为它与维护者的机器同为 macOS 15、同为 arm64。arm64 runner 容量紧张
-#   时，macOS 的任务可能长时间排不上而被平台取消，那不代表测试失败。
+# macOS 的 arm64 标签用 macos-15 而不是 macos-latest：项目目标是 Apple
+#   Silicon 的 macOS，选 macos-15（macOS 15 arm64）是因为它与维护者的机器
+#   同为 macOS 15、同为 arm64（macos-latest 目前是 macOS 26）。
 #
-# macOS 任务合并：static-and-link 与 install 原本在 macOS 上各排一个任务，
-#   两个任务定义完全相同（同样的 runs-on），排不排得上只取决于当时的容量。
-#   实测排队约 15 分钟仍没分到 runner 的任务会被平台取消；四次运行里，macOS
-#   的 arm64 任务一共排队 7 次，6 次被容量取消，只排上 1 次。一次运行排两个
-#   macOS 任务，只要有一个排不上，整次运行就是红的，而且第 1、2 层测试从来
-#   没有在 macOS 的 CI 上跑过。所以合并成一个 all-tiers (macos-15)：一次运行
-#   只排一个 macOS 任务，抢到 runner 就把三层都跑完；仍可能被取消，那不代表
-#   测试失败。
-#   macos-15 的 runner 预装 PowerShell，PowerShell 相关的检查在 macOS 上照常
-#   运行；tests/link-ps.test.mjs、tests/install-ps.test.mjs 与
-#   tests/steps-ps.test.mjs（install.ps1 的 $PROFILE 接入、本机文件生成与各
-#   步骤函数单元测试）在没有 pwsh 的 runner 上自动跳过。
+# macOS 有两个任务：
+#   1. all-tiers (macos-15)：arm64 上跑完三层。arm64 runner 容量紧张，
+#      实测排队约 15 分钟仍没分到 runner 的任务会被平台取消，那不代表测试
+#      失败。static-and-link 与 install 原本在 macOS 上各排一个任务，定义
+#      完全相同，排不排得上只取决于当时的容量；2026-12-23 一天内 arm64 任务
+#      10 次排队 8 次被容量取消、只排上 2 次。所以合并成一个：一次运行只排
+#      一个 arm64 任务，抢到 runner 就把三层都跑完。
+#   2. static-and-link (macos-15-intel)：Intel 的 macOS 15 上跑第 1、2 层，
+#      arm64 排不上时的保底（Intel runner 容量充足）。不跑第 3 层：atuin
+#      没有 darwin/amd64 构建。Intel 镜像预装 PowerShell，PowerShell 相关的
+#      检查照常运行；没有预装 shellcheck，而 Homebrew 已不再支持 Intel 版
+#      macOS（源码编译 shellcheck 实测导致任务超时），所以取官方的预编译包；
+#      默认的 Node 是 22，测试用工具缓存里的 Node 24。
+#
+#   两个 macOS 镜像（arm64 的 macos-15 与 Intel 的 macos-15-intel）都预装
+#   PowerShell，PowerShell 相关的检查在 macOS 上照常运行；
+#   tests/link-ps.test.mjs、tests/install-ps.test.mjs 与 tests/steps-ps.test.mjs
+#   （install.ps1 的 $PROFILE 接入、本机文件生成与各步骤函数单元测试）在
+#   没有 pwsh 的 runner 上自动跳过。
 #
 # 任务 1 static-and-link: 第 1 层静态检查 + 第 2 层隔离链接测试。
 #   ubuntu 需要补装 zsh（shellcheck 预装）；Windows 的 pwsh 与
@@ -128,6 +132,42 @@ jobs:
       # 需要联网（下载 mise / CLI 工具 / zinit 插件）
       - name: 真实安装并冒烟断言（临时 HOME）
         run: bash tests/install-scenario.sh
+
+  # macOS 的第 1、2 层在 Intel runner 上的保底：arm64 的 all-tiers 排不上时，
+  # 静态检查、链接测试和伪终端用例仍有 macOS 上的证据。不跑第 3 层（atuin
+  # 没有 darwin/amd64 构建）。Homebrew 已不支持 Intel 版 macOS，shellcheck 取
+  # 官方的预编译包（校验 SHA256）；Node 24 在 runner 的工具缓存里，默认在
+  # PATH 上的是 Node 22。
+  macos-intel:
+    name: static-and-link (macos-15-intel)
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 安装前置工具（工具缓存里的 Node 24、shellcheck 预编译包）
+        shell: bash
+        run: |
+          shopt -s nullglob
+          node24=("${AGENT_TOOLSDIRECTORY:-$RUNNER_TOOL_CACHE}"/node/24.*/x64)
+          if [ "${#node24[@]}" -eq 0 ]; then
+            echo "工具缓存里没有 Node 24" >&2
+            exit 1
+          fi
+          echo "${node24[0]}/bin" >> "$GITHUB_PATH"
+          mkdir -p "$RUNNER_TEMP/shellcheck"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/shellcheck.tar.gz" \
+            https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.darwin.x86_64.tar.gz
+          actual="$(shasum -a 256 "$RUNNER_TEMP/shellcheck.tar.gz" | cut -d' ' -f1)"
+          if [ "$actual" != "5d7d970bb3b1f4bbc085bb832931732628969873df9e13678cd0204ab540fc65" ]; then
+            echo "shellcheck 预编译包校验失败: $actual" >&2
+            exit 1
+          fi
+          tar -xzf "$RUNNER_TEMP/shellcheck.tar.gz" -C "$RUNNER_TEMP/shellcheck" --strip-components=1
+          echo "$RUNNER_TEMP/shellcheck" >> "$GITHUB_PATH"
+
+      - name: 运行第 1、2 层测试
+        run: node --test tests/static.test.mjs tests/link.test.mjs tests/link-ps.test.mjs tests/install-ps.test.mjs tests/steps-ps.test.mjs tests/profile-init.test.mjs
 
   # 不带 -Tools 的默认安装路径（全量工具集）：见文件头注释「任务 3」。
   # 装 .config/mise/config.toml 里的全部工具，耗时长，单独成任务

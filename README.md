@@ -239,7 +239,7 @@ macOS / Linux 建软链；Windows 建 NTFS 目录 junction（不需要管理员�
 - Windows：通过 SSH 登录的会话里，交互式配置不会自动加载；需要时在 `local.ps1` 里手动点号加载 `profile.interactive.ps1`。
 - Windows：非交互的 `pwsh` 调用（`-Command`、VS Code 任务、CI）仍会加载入口 `profile.ps1`，但不加载交互式配置（`profile.interactive.ps1`），所以 PATH 上没有 mise 管理的工具；需要时用 `mise exec -- <命令>`，或把 mise 的 shims 目录加进用户 PATH。
 - Windows Terminal 的配色片段只作用于各 PowerShell 配置文件，不改变默认配置文件。
-- macOS 一端按 Apple Silicon（arm64）维护，CI 也只在 arm64 上验证。Intel Mac 不在支持范围内：Homebrew 已不再支持 Intel 版 macOS，atuin 也没有 x64 构建。
+- macOS 一端按 Apple Silicon（arm64）维护，真实安装只在 arm64 上验证；Intel 的 runner 只用来跑第 1、2 层测试。Intel Mac 不在支持范围内：Homebrew 已不再支持 Intel 版 macOS，atuin 也没有 x64 构建。
 - mise 的 `use_versions_host` 这类会触发 GitHub 匿名限流的设置没有放进模板；需要时写在不入库的 `.config/mise/config.local.toml` 里。
 - mise 默认拒绝安装周下载量低于 1000 的 npm 包（供应链保护），并且会中止整个工具安装。个人要用、但不适合放进模板的工具，写在不入库的 `.config/mise/config.local.toml` 里；被拒的包需要显式批准，例如 `"npm:某工具" = { version = "latest", allow_low_downloads = true }`，批准前先核实包名和发布者。
 - 极简的 Linux 镜像里，mise 安装的 node 26+ 需要 `libatomic1`。
@@ -259,4 +259,4 @@ mise run test           # 第 1、2 层
 mise run test:install   # 再加第 3 层，需要联网，较慢
 ```
 
-CI（`.github/workflows/ci.yml`）在 ubuntu、macOS、Windows 三个系统的 runner 上运行。`static-and-link` 跑第 1、2 层（`node --test`），`install` 跑第 3 层，这两个任务只在 ubuntu 和 Windows 上运行；macOS 把三层合在一个任务 `all-tiers` 里——arm64 runner 容量紧张，实测排队约 15 分钟仍没分到 runner 的任务会被平台取消，一次运行只排一个 macOS 任务，抢到 runner 就能跑完三层。macOS 的任务被取消不代表测试失败。第 3 层在 ubuntu / macOS 上是临时 HOME 里的 `tests/install-scenario.sh`，在 Windows 上是全量模式的 `tests/install-scenario.ps1 -Full`（只用于一次性的 CI 虚拟机）。
+CI（`.github/workflows/ci.yml`）在 ubuntu、macOS、Windows 三个系统的 runner 上运行。`static-and-link` 跑第 1、2 层（`node --test`），`install` 跑第 3 层，这两个任务只在 ubuntu 和 Windows 上运行；macOS 有两个任务：`all-tiers` 在 arm64（`macos-15`）上跑完三层——arm64 runner 容量紧张，实测排队约 15 分钟仍没分到 runner 的任务会被平台取消，被取消不代表测试失败；`static-and-link (macos-15-intel)` 在 Intel 的 macOS 15 上跑第 1、2 层，作为 arm64 排不上时的保底（不跑第 3 层，因为 atuin 没有 Intel 构建）。第 3 层在 ubuntu / macOS 上是临时 HOME 里的 `tests/install-scenario.sh`，在 Windows 上是全量模式的 `tests/install-scenario.ps1 -Full`（只用于一次性的 CI 虚拟机）。
