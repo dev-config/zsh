@@ -1,6 +1,12 @@
 # ==============================================================================
 # CI —— 三层测试
 #
+# macOS 的 runner 标签用 macos-26-intel 而不是 macos-latest：macos-latest 目前
+#   是 macOS 26 arm64，GitHub 的 arm64 runner 容量紧张，任务长时间排不上会被
+#   平台直接取消（"The job was not acquired by Runner of type hosted even after
+#   multiple attempts"，注解里明确提到 arm64 容量约束）；先改用同版本的 Intel
+#   镜像，容量恢复后再换回 macos-latest。
+#
 # 任务 1 static-and-link: 第 1 层静态检查 + 第 2 层隔离链接测试。
 #   ubuntu 需要补装 zsh（macOS 自带）；macOS 需要补装 shellcheck（ubuntu 预装）；
 #   Windows 的 pwsh 与 PSScriptAnalyzer 预装。Windows runner 上没有 zsh，zsh
@@ -19,6 +25,13 @@
 #   模块、字体和注册表），只适合一次性的 CI 虚拟机；runner 没有 winget 和
 #   Windows Terminal，安装脚本会以警告跳过对应步骤。字体包较大（下载加
 #   注册），所以超时放宽到 60 分钟。
+#
+# 任务 3 install-full-tools: Windows 上验证不带参数安装时的默认路径——
+#   -Full 全量模式 + DEV_CONFIG_TEST_TOOLS=all（见 tests/install-scenario.ps1），
+#   安装脚本不带 -Tools 地运行，安装 .config/mise/config.toml 里的全部工具。
+#   CI 日志里出现过 mise 安装 python 时「artifact attestation 校验失败」的
+#   报错（当时发生在测试的隔离环境里），需要在真实环境里确认。装全部工具
+#   耗时长，所以单独成任务、超时放宽到 120 分钟。
 #
 # ubuntu / macOS 的 runner 镜像预装 Node 24，Windows 预装 Node 与 PowerShell 7，
 # 无需 actions/setup-node。
@@ -46,7 +59,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-26-intel, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -72,7 +85,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-26-intel, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -87,4 +100,18 @@ jobs:
       # 策略、PSFzf 模块、字体与注册表）；字体包较大，耗时较长
       - name: 真实安装并冒烟断言（全量模式，一次性虚拟机）
         if: runner.os == 'Windows'
+        run: pwsh -NoProfile -File tests/install-scenario.ps1 -Full
+
+  # 不带 -Tools 的默认安装路径（全量工具集）：见文件头注释「任务 3」。
+  # 装 .config/mise/config.toml 里的全部工具，耗时长，单独成任务
+  install-full-tools:
+    name: install-full-tools (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      DEV_CONFIG_TEST_TOOLS: all
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 真实安装全部 mise 工具并冒烟断言（全量模式，一次性虚拟机）
         run: pwsh -NoProfile -File tests/install-scenario.ps1 -Full

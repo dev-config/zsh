@@ -48,7 +48,11 @@
 #   环境变量:
 #     DEV_CONFIG_SRC        被测仓库的位置（默认为本脚本所在目录的上一级）
 #     DEV_CONFIG_TEST_TOOLS mise 工具列表（逗号分隔，默认隔离模式
-#                           starship,zoxide,fzf,atuin；全量模式再加上 node）
+#                           starship,zoxide,fzf,atuin；全量模式再加上 node）。
+#                           值为 all 时运行安装脚本不带 -Tools——安装
+#                           .config/mise/config.toml 里的全部工具，即真实
+#                           用户不带参数安装时的默认路径（CI 的
+#                           install-full-tools 任务用它验证这条默认路径）
 #
 #   退出码: 0 通过，1 失败。
 # ==============================================================================
@@ -163,11 +167,14 @@ try {
     ## ☰ 工具集与环境变量
 
     # 工具集：DEV_CONFIG_TEST_TOOLS（逗号分隔）覆盖；默认隔离模式是
-    # starship,zoxide,fzf,atuin，全量模式再加上 node
+    # starship,zoxide,fzf,atuin，全量模式再加上 node。值为 all 时不带 -Tools
+    # 运行安装脚本（安装配置里的全部工具，即真实用户不带参数安装时的默认
+    # 路径；其它取值的行为不变）。
     $toolList = [Environment]::GetEnvironmentVariable('DEV_CONFIG_TEST_TOOLS')
     if ([string]::IsNullOrEmpty($toolList)) {
         $toolList = if ($Full) { 'starship,zoxide,fzf,atuin,node' } else { 'starship,zoxide,fzf,atuin' }
     }
+    $allTools = ($toolList -eq 'all')
 
     # 子进程继承本进程的环境变量，所以直接设置在 $env: 上
     if (-not $Full) {
@@ -243,12 +250,21 @@ try {
         }
     }
 
-    # 运行安装脚本（子进程；工作目录 = 临时工作目录，不能是仓库目录里面）
+    # 运行安装脚本（子进程；工作目录 = 临时工作目录，不能是仓库目录里面）。
+    # DEV_CONFIG_TEST_TOOLS=all 时不带 -Tools：安装配置里的全部工具
     if ($installOk) {
         $installArgs = if ($Full) {
-            @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $installPs1, '-Yes', '-Tools', $toolList)
+            if ($allTools) {
+                @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $installPs1, '-Yes')
+            } else {
+                @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $installPs1, '-Yes', '-Tools', $toolList)
+            }
         } else {
-            @('-NoProfile', '-File', $installPs1, '-Home', $target, '-Yes', '-Tools', $toolList, '-Skip', 'font')
+            if ($allTools) {
+                @('-NoProfile', '-File', $installPs1, '-Home', $target, '-Yes', '-Skip', 'font')
+            } else {
+                @('-NoProfile', '-File', $installPs1, '-Home', $target, '-Yes', '-Tools', $toolList, '-Skip', 'font')
+            }
         }
         $installResult = Invoke-DevSmokeChild -FilePath $pwshExe -ArgumentList $installArgs -WorkingDirectory $work
         if ($installResult.ExitCode -eq 0) {
