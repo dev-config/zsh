@@ -30,7 +30,7 @@ import {
   makeTmp,
   copyRepo,
   installPs1,
-  ps1Env,
+  installEnv,
   run,
   readManifest,
   listFiles,
@@ -501,7 +501,9 @@ test('第 2 层：-Home 的值以 - 开头时报需要一个参数', { skip: SKI
   const { tmp, repo, home } = setup();
   const r = run('pwsh', ['-NoProfile', '-File', path.join(repo, 'install.ps1'), '-Home', '-x'], {
     cwd: path.dirname(repo),
-    env: ps1Env(home),
+    // 直接运行 install.ps1：用 installEnv（Windows 上不把 USERPROFILE 指到
+    // home，pwsh 启动时写的缓存不会落进被测的 home；非 Windows 上两者恒等）
+    env: installEnv(home),
   });
   assertRejected(r, tmp, home, '参数 -Home -x');
   assert.ok(

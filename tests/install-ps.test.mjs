@@ -4,8 +4,10 @@
 // 验证 install.ps1 的 profile（$PROFILE 存根接入）、personal（本机文件生成）
 // 与 font（字体安装，经 -FontArchive 用本地包离线跑通校验分支）几步。风格与
 // link-ps.test.mjs 一致：每个测试自己建临时目录、复制仓库副本、
-// 建干净的 home；install.ps1 一律通过 lib.mjs 的 installPs1 / run + ps1Env
-// 运行（hermetic 环境变量 + -Home 指向临时目录），绝不碰真实 $HOME。
+// 建干净的 home；install.ps1 一律通过 lib.mjs 的 installPs1 运行，不经
+// installPs1 直接调 pwsh 的会话：运行 install.ps1（带 -Home）或只加载函数库
+// 的用 installEnv，需要 $HOME = home 的会话（点号加载存根、管道模式、git）
+// 用 ps1Env——两者都是 hermetic 环境变量，绝不碰真实 $HOME。
 // 有 pwsh 的环境都跑（Linux 测试镜像、Windows CI）；没有 pwsh 时整组跳过。
 //
 // 存根的默认位置是 <home>/Documents/PowerShell/profile.ps1（installPs1 固定
@@ -29,6 +31,7 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
@@ -39,6 +42,7 @@ import {
   copyRepo,
   expectedLocalAppData,
   installPs1,
+  installEnv,
   ps1Env,
   run,
   listFiles,
@@ -57,14 +61,14 @@ const SKIP_ZIP = SKIP_NO_PWSH || SKIP_NO_PYTHON3;
 // 假 mise 是 bash 脚本（按 shebang 执行），Windows 上跑不了
 const SKIP_FAKE_MISE = SKIP_NO_PWSH || (isWindows ? 'Windows 上跑不了 bash 假 mise，跳过' : false);
 // 管道模式一节的测试都会不带 -Home 运行 install.ps1（iex 或单独保存的脚本
-// -File）。Windows 上 $PROFILE 的位置取自系统的「文档」文件夹（注册表里的
-// 用户设置），不受环境变量影响——把 HOME/USERPROFILE 指到临时目录并不能让
-// $PROFILE 跟着走：不带 -Home 运行会写入真实的 $PROFILE，也会触发真实的安装
-// 步骤（放宽执行策略、winget、字体注册表等）。所以该节测试在 Windows 上整体
-// 跳过；Linux / macOS 上 install.ps1 仅供测试（按 Windows 布局落到临时 home），
-// 绝不碰真实 $HOME，照常运行。
+// -File）。Windows 上 $PROFILE 取自系统的「文档」文件夹，不保证跟随测试环境
+// 里重定向的 HOME（CI 实测：带 -Home 运行时 $HOME 确实跟着重定向的
+// USERPROFILE 走了，但管道模式的测试都不带 -Home）：不带 -Home 运行会写入
+// 真实的 $PROFILE，也会触发真实的安装步骤（放宽执行策略、winget、字体注册表
+// 等）。所以该节测试在 Windows 上整体跳过；Linux / macOS 上 install.ps1 仅供
+// 测试（按 Windows 布局落到临时 home），绝不碰真实 $HOME，照常运行。
 const SKIP_PIPE_ON_WINDOWS = isWindows
-  ? 'Windows 上 $PROFILE 的位置取自系统的「文档」文件夹、不受环境变量影响；'
+  ? 'Windows 上 $PROFILE 取自系统的「文档」文件夹，不保证跟随测试环境里重定向的 HOME；'
     + '不带 -Home 运行会写入真实的 $PROFILE，也会触发真实的安装步骤，跳过'
   : false;
 const SKIP_PIPE = SKIP_NO_PWSH || SKIP_PIPE_ON_WINDOWS || false;
@@ -517,7 +521,9 @@ test('第 2 层：交互式提问取得 git 身份', { skip: SKIP_PTY }, () => {
   const r = run(
     'bash',
     ['-c', 'printf \'name2\\naddr.example.invalid\\n\' | timeout 60 script -qec "$1" /dev/null', '-', cmd],
-    { cwd: tmp, env: ps1Env(home, { TERM: 'xterm-256color' }) },
+    // 直接运行 install.ps1（带 -Home）：用 installEnv（Windows 上不把
+    // USERPROFILE 指到 home）；非 Windows 上两者恒等
+    { cwd: tmp, env: installEnv(home, { TERM: 'xterm-256color' }) },
   );
   assert.equal(r.status, 0, `伪终端安装失败:\n${r.stdout}${r.stderr}`);
   assertIdentity(
@@ -654,9 +660,8 @@ test('第 2 层：警告走 stderr', { skip: SKIP_NO_PWSH }, () => {
 // 全程在仓库副本之外的临时目录里运行，绝不碰真实 $HOME。
 //
 // ▸ Windows 上本节的测试全部跳过：本节测试都不带 -Home 运行 install.ps1，
-//   而 Windows 上 $PROFILE 的位置取自系统的「文档」文件夹（注册表里的用户
-//   设置），不受环境变量影响——把 HOME/USERPROFILE 指到临时目录并不能让
-//   $PROFILE 跟着走，不带 -Home 运行会写入真实的 $PROFILE，也会触发真实的
+//   而 Windows 上 $PROFILE 取自系统的「文档」文件夹，不保证跟随测试环境里
+//   重定向的 HOME，不带 -Home 运行会写入真实的 $PROFILE，也会触发真实的
 //   安装步骤（放宽执行策略、winget、字体注册表等）。Linux 容器与 macOS 上
 //   install.ps1 仅供测试，一切落点都在临时目录里，照常运行。
 //
@@ -1017,7 +1022,9 @@ test('第 2 层：DEV_CONFIG_SKIP 与 -Skip 等价', { skip: SKIP_NO_PWSH }, () 
 // 两者都生效（都没有生成）
 test('第 2 层：DEV_CONFIG_SKIP 与命令行 -Skip 合并', { skip: SKIP_NO_PWSH }, () => {
   const { tmp, repo, home } = setup();
-  const r = installPs1(repo, home, ['-Skip', 'profile'], { DEV_CONFIG_SKIP: 'personal' });
+  // 显式跳过会联网的步骤（font / mise / tools）：这条测试只验证两个来源的
+  // 步骤合并，Windows 上不跳过就会触发真实的下载与安装
+  const r = installPs1(repo, home, ['-Skip', 'profile,font,mise,tools'], { DEV_CONFIG_SKIP: 'personal' });
   assert.equal(r.status, 0, `install.ps1 失败:\n${r.stdout}${r.stderr}`);
   assert.ok(!existsSync(stubPath(home)), '命令行 -Skip profile 应生效：不应创建存根');
   assert.ok(
@@ -1187,12 +1194,87 @@ test('第 2 层：安装后钩子被执行', { skip: SKIP_NO_PWSH }, () => {
     `Set-Content -LiteralPath '${marker}' -Value 'hook ran'\n`,
   );
   const log = path.join(tmp, 'mise.log');
-  const r = installPs1(repo, home, ['-Skip', 'personal'], { FAKE_MISE_LOG: log });
+  // 显式跳过会联网的步骤（font / mise / tools）：这条测试只验证钩子被执行，
+  // Windows 上不跳过就会触发真实的下载与安装
+  const r = installPs1(repo, home, ['-Skip', 'personal,font,mise,tools'], { FAKE_MISE_LOG: log });
   assert.equal(r.status, 0, `install.ps1 失败:\n${r.stdout}${r.stderr}`);
   assert.ok(r.stdout.includes('运行安装后钩子'), `stdout 应包含 运行安装后钩子:\n${r.stdout}`);
   assert.ok(existsSync(marker), '钩子应被执行（写出标记文件）');
   assert.ok(readFileSync(marker, 'utf8').includes('hook ran'), '标记文件内容应来自钩子');
 });
+
+// ---------------------------------------------------------------------------
+// 「同一个目录的不同写法」：仓库目录的识别
+//
+// 同一个目录可以有多种写法（链接形式、8.3 短路径形式），install.ps1 在做
+// 「安装目标不能是仓库目录本身」的判断前，必须先把两边展开成一致的形式。
+// ---------------------------------------------------------------------------
+
+// 4.1（所有系统都跑）：安装脚本在仓库目录的链接形式（Windows 上 junction，
+//     其它平台符号链接）里运行，-Home 给的是仓库副本本身。脚本要先解析链接
+//     到真实路径、再与 -Home 比较，两者应当相等并报「不能是仓库目录本身」。
+test('第 2 层：经链接访问仓库目录时仍识别仓库目录本身', { skip: SKIP_NO_PWSH }, () => {
+  const { tmp, repo, home } = setup();
+  const alias = path.join(tmp, 'repo-alias');
+  // Windows 上 junction 不需要特权；其它平台 type 被忽略，就是普通符号链接
+  symlinkSync(repo, alias, 'junction');
+  const r = run(
+    'pwsh',
+    ['-NoProfile', '-File', path.join(alias, 'install.ps1'), '-Home', repo, '-LinkOnly'],
+    { cwd: tmp, env: installEnv(home) },
+  );
+  assert.equal(r.status, 1, `应以退出码 1 失败:\n${r.stdout}${r.stderr}`);
+  assert.ok(
+    stripAnsi(r.stderr).includes('不能是仓库目录本身'),
+    `报错应含「不能是仓库目录本身」: ${stripAnsi(r.stderr)}`,
+  );
+  assert.ok(
+    existsSync(path.join(repo, '.config', 'git', 'config')),
+    '仓库里的 .config/git/config 应原样保留',
+  );
+  assert.deepEqual(listBakEntries(repo), [], '仓库目录下不应有 .bak. 条目');
+  assert.deepEqual(readdirSync(home), [], 'home 应保持为空');
+});
+
+// 4.2（仅 Windows）：-Home 用 8.3 短路径写法。先用 pwsh 取仓库副本的短路径
+//     （Scripting.FileSystemObject；环境用 installEnv，不把 USERPROFILE 指到
+//     home）。卷上没有启用短名时（短路径与原路径相同）跳过；否则报
+//     「不能是仓库目录本身」且仓库副本完好。
+//     测试只在 Windows 上注册：其它平台没有 8.3 短路径这回事，注册了也只能
+//     跳过（Linux / macOS 上的 run.sh 因此保持 0 个跳过）。
+if (isWindows) {
+  test('第 2 层：Windows 上 -Home 用 8.3 短路径写法时仍识别仓库目录', { skip: SKIP_NO_PWSH }, (t) => {
+    const { tmp, repo, home } = setup();
+    const q = run(
+      'pwsh',
+      ['-NoProfile', '-Command', `(New-Object -ComObject Scripting.FileSystemObject).GetFolder('${repo}').ShortPath`],
+      { cwd: tmp, env: installEnv(home) },
+    );
+    assert.equal(q.status, 0, `取短路径失败:\n${q.stdout}${q.stderr}`);
+    const shortPath = q.stdout.trim();
+    assert.ok(shortPath !== '', 'ShortPath 不应为空');
+    if (shortPath.toLowerCase() === repo.toLowerCase()) {
+      t.skip('卷上没有启用 8.3 短名（短路径与原路径相同），无法测短路径写法');
+      return;
+    }
+    const r = run(
+      'pwsh',
+      ['-NoProfile', '-File', path.join(repo, 'install.ps1'), '-Home', shortPath, '-LinkOnly'],
+      { cwd: tmp, env: installEnv(home) },
+    );
+    assert.equal(r.status, 1, `应以退出码 1 失败:\n${r.stdout}${r.stderr}`);
+    assert.ok(
+      stripAnsi(r.stderr).includes('不能是仓库目录本身'),
+      `报错应含「不能是仓库目录本身」: ${stripAnsi(r.stderr)}`,
+    );
+    assert.ok(
+      existsSync(path.join(repo, '.config', 'git', 'config')),
+      '仓库里的 .config/git/config 应原样保留',
+    );
+    assert.deepEqual(listBakEntries(repo), [], '仓库目录下不应有 .bak. 条目');
+    assert.deepEqual(readdirSync(home), [], 'home 应保持为空');
+  });
+}
 
 // 30. 不污染被测仓库：测试前后 SRC 文件列表相同
 test('第 2 层：测试不污染被测仓库', { skip: SKIP_NO_PWSH }, () => {

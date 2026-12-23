@@ -31,12 +31,18 @@ export const SRC = process.env.DEV_CONFIG_SRC
 
 // 在系统临时目录的真实路径下新建一个唯一目录，返回其绝对路径。
 // ▸ 为什么先 realpathSync: Windows 的 %TEMP% 有时是 8.3 短路径形式（CI 日志里
-//   出现过 C:\Users\RUNNER~1\AppData\Local\Temp\...），Node 的 realpathSync
-//   会把它解析成长路径，而 PowerShell 按传入的原样使用，两边拼出来的路径
-//   字符串对不上。在系统临时目录的真实路径下建目录，可以让 Node 侧与
-//   PowerShell 侧拿到同一串字符；非 Windows 上这是恒等变换。
+//   出现过 C:\Users\RUNNER~1\AppData\Local\Temp\...），PowerShell 按传入的
+//   原样使用路径，两边拼出来的路径字符串对不上。在系统临时目录的真实路径下
+//   建目录，可以让 Node 侧与 PowerShell 侧拿到同一串字符。
+// ▸ 为什么 Windows 上用 realpathSync.native: Node 的 fs.realpathSync 只解析
+//   符号链接，并不展开 8.3 短路径名——上一轮已经把临时目录建在
+//   realpathSync(tmpdir()) 下，CI 里仍拿到 RUNNER~1 形式；会展开 8.3 短名的
+//   是 fs.realpathSync.native。非 Windows 上两者恒等，保持 realpathSync。
 export function makeTmp() {
-  return mkdtempSync(path.join(realpathSync(tmpdir()), 'dev-config-test-'));
+  const realTmp = process.platform === 'win32'
+    ? realpathSync.native(tmpdir())
+    : realpathSync(tmpdir());
+  return mkdtempSync(path.join(realTmp, 'dev-config-test-'));
 }
 
 // 把被测仓库（包含 .git）完整复制到 dest，返回 dest。测试一律对副本运行 install.sh。
@@ -165,15 +171,31 @@ export function expectedLocalAppData(home) {
 
 // 用 pwsh 运行仓库副本里的 install.ps1：
 //   - 固定带 -Home home；
-//   - 环境变量 = pwshEnv(hermeticEnv(home) 加上 extraEnv)（保证 hermetic）；
+//   - 环境变量 = installEnv(home, extraEnv)（见下：hermetic + pwsh 状态目录
+//     重定向 + Windows 上不把 USERPROFILE 指到 home；后者还带一道结构性的
+//     保险——win32 上默认给 DEV_CONFIG_SKIP 追加 font,mise,tools，防止不带
+//     -LinkOnly、也没有显式跳过的测试在 Windows 上触发真实的下载与安装）；
 //   - 工作目录 = 仓库副本和 home 所在的临时目录（不能是仓库副本里面）。
 export function installPs1(repoCopy, home, args = [], extraEnv = {}) {
+  // 结构性保险（仅 Windows）：给 DEV_CONFIG_SKIP 默认追加 font,mise,tools，
+  // 测试经 extraEnv 自己给了 DEV_CONFIG_SKIP 时与之合并（环境变量的取值排在
+  // 前面，install.ps1 里两处来源合并后一起校验）。这样即使以后有人写了不带
+  // -LinkOnly、也没有显式跳过的测试，也不会在 Windows 上触发真实的下载与
+  // 安装（字体包、mise 官方安装脚本、mise install 全部工具都要联网）。
+  // 非 Windows 不追加：Linux 容器里的假 mise 用例要靠 tools 步骤执行。
+  let envExtra = extraEnv;
+  if (process.platform === 'win32') {
+    const skip = ['font', 'mise', 'tools'];
+    const given = extraEnv.DEV_CONFIG_SKIP;
+    if (given !== undefined) skip.unshift(...given.split(','));
+    envExtra = { ...extraEnv, DEV_CONFIG_SKIP: skip.join(',') };
+  }
   return run(
     'pwsh',
     ['-NoProfile', '-File', path.join(repoCopy, 'install.ps1'), '-Home', home, ...args],
     {
       cwd: path.dirname(repoCopy),
-      env: pwshEnv({ ...hermeticEnv(home), ...extraEnv }),
+      env: installEnv(home, envExtra),
     },
   );
 }
@@ -181,8 +203,29 @@ export function installPs1(repoCopy, home, args = [], extraEnv = {}) {
 // 给测试里不经 installPs1 直接调 pwsh 的场合用（例如点号加载生成的存根、
 // 在伪终端里运行 install.ps1）：环境变量 = pwshEnv(hermeticEnv(home) 加上
 // extraEnv)，与 installPs1 的环境保持一致。
+// ▸ 注意：需要 $HOME = home 的会话才用它——点号加载存根（存根按 $HOME 拼
+//   配置路径）、管道模式（安装落点就是 $HOME）、git（要读到 home 下的
+//   .gitconfig）等；运行 install.ps1（带 -Home）或只加载函数库的会话请用
+//   下面的 installEnv（Windows 上不把 USERPROFILE 指到 home）。
 export function ps1Env(home, extraEnv = {}) {
   return pwshEnv({ ...hermeticEnv(home), ...extraEnv });
+}
+
+// 运行安装脚本（installPs1）或只加载函数库（runLibrary）的 pwsh 会话用的
+// 环境变量：以 ps1Env(home, extraEnv) 为基础，Windows 上再把 USERPROFILE 从
+// home 挪到 PWSH_STATE_ROOT\profile（目录建出来），HOME 仍指向 home。
+// ▸ 原因: pwsh 启动时（连「参数错误、脚本根本没执行」的用例也不例外）会往
+//   %USERPROFILE%\AppData 写缓存，CI 实测即使 LOCALAPPDATA 已经被 pwshEnv
+//   重定向，home 下也会多出 AppData，让「home 目录应保持为空」一类的断言
+//   失败。带 -Home 运行的安装脚本和只加载函数的库会话都不依赖 $HOME 的
+//   具体位置，把 USERPROFILE 挪走是安全的。
+export function installEnv(home, extraEnv = {}) {
+  const env = ps1Env(home, extraEnv);
+  if (process.platform === 'win32') {
+    env.USERPROFILE = path.join(PWSH_STATE_ROOT, 'profile');
+    mkdirSync(env.USERPROFILE, { recursive: true });
+  }
+  return env;
 }
 
 // 点号加载仓库副本里的 install.ps1（设置 DEV_CONFIG_INSTALL_LIBRARY=1，只定义函数），
@@ -191,7 +234,7 @@ export function runLibrary(repoCopy, home, body, extraEnv = {}) {
   return run(
     'pwsh',
     ['-NoProfile', '-Command', `. '${path.join(repoCopy, 'install.ps1')}'\n${body}`],
-    { cwd: path.dirname(repoCopy), env: ps1Env(home, { DEV_CONFIG_INSTALL_LIBRARY: '1', ...extraEnv }) },
+    { cwd: path.dirname(repoCopy), env: installEnv(home, { DEV_CONFIG_INSTALL_LIBRARY: '1', ...extraEnv }) },
   );
 }
 
