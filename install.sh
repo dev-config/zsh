@@ -51,6 +51,8 @@ ROOT=''                # 仓库根目录（脚本所在目录的真实路径）
 TARGET_HOME=''         # 安装目标 HOME（默认 $HOME）
 SKIP_ALL=''            # 合并后的跳过列表（--link-only 与 --skip 的并集）
 TOOLS_ARR=()           # --tools 拆分后的 mise 工具列表
+TOOLS_FAILED=()        # 没有装上的 mise 工具（每项「名字 版本」）；非空时小结里列出
+TOOLS_INSTALL_FAILED=0 # mise install 以非零退出码结束（即使列不出具体工具，最后也以退出码 1 结束）
 
 # links.tsv 解析结果与小结记录
 L_SRC=(); L_DST=(); L_PLAT=()
@@ -818,6 +820,7 @@ install_mise_tools() {
     return 0
   fi
   info "正在通过 mise 安装 CLI 工具..."
+  local rc=0
   (
     export HOME="$TARGET_HOME"
     cd "$TARGET_HOME"
@@ -826,6 +829,65 @@ install_mise_tools() {
     else
       mise install
     fi
+  ) || rc=$?
+  if (( rc == 0 )); then
+    return 0
+  fi
+  # 个别工具装不上不该让整个安装半途而废：mise 已经把能装的都装了，这里记下
+  # 没装上的工具，继续后面的步骤；小结里列出，最后以退出码 1 结束。
+  TOOLS_INSTALL_FAILED=1
+  collect_failed_tools
+  if (( ${#TOOLS_FAILED[@]} > 0 )); then
+    warn "有 ${#TOOLS_FAILED[@]} 个工具没有装上（原因见上方 mise 的输出）: ${TOOLS_FAILED[*]}"
+  else
+    warn "mise install 以退出码 $rc 结束，但没有列出没装上的工具；原因见上方 mise 的输出"
+  fi
+}
+
+# 问 mise 哪些工具还没装上（mise ls --missing），把「名字 版本」记进
+# TOOLS_FAILED。给了 --tools 时只保留这次要装的那几个（配置里没被点名的工具
+# 本来就不装）。这一步自己也失败时 TOOLS_FAILED 保持为空，由调用方给出笼统的提示。
+
+collect_failed_tools() {
+  local line name version rest item tool matched seen
+  TOOLS_FAILED=()
+  while IFS= read -r line; do
+    line=$(printf '%s' "$line" | sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g')
+    read -r name version rest <<< "$line"
+    # read 把空白合并后，「(missing)」是第三个词（rest 以它开头）
+    [[ ${rest:-} == "(missing)"* ]] || continue
+    if (( ${#TOOLS_ARR[@]} > 0 )); then
+      # 只保留被点名的工具：tool 等于 name、或以 name@ 开头
+      # （npm:@scope/pkg 这种名字里本来就含 @，不能用「去掉 @ 后面的部分」来比较）
+      matched=0
+      for tool in "${TOOLS_ARR[@]}"; do
+        if [[ $tool == "$name" || $tool == "$name@"* ]]; then
+          matched=1
+          break
+        fi
+      done
+      if (( matched == 0 )); then
+        continue
+      fi
+    fi
+    item="$name $version"
+    seen=0
+    # bash 3.2 下 set -u 会把空数组的展开当成未绑定变量，先检查长度
+    if (( ${#TOOLS_FAILED[@]} > 0 )); then
+      for tool in "${TOOLS_FAILED[@]}"; do
+        if [[ $tool == "$item" ]]; then
+          seen=1
+          break
+        fi
+      done
+    fi
+    if (( seen == 0 )); then
+      TOOLS_FAILED+=("$item")
+    fi
+  done < <(
+    export HOME="$TARGET_HOME"
+    cd "$TARGET_HOME"
+    mise ls --missing 2>/dev/null || true
   )
 }
 
@@ -888,7 +950,17 @@ print_summary() {
       info "  生成: $item"
     done
   fi
-  info "完成。下一步：重新打开终端以加载新配置。"
+  if (( ${#TOOLS_FAILED[@]} > 0 )); then
+    warn "以下工具没有装上（退出码将为 1；解决后重新运行安装脚本即可补装）:"
+    for item in "${TOOLS_FAILED[@]}"; do
+      warn "  $item"
+    done
+  fi
+  if (( TOOLS_INSTALL_FAILED == 1 )); then
+    info "其余步骤已完成。下一步：重新打开终端以加载新配置。"
+  else
+    info "完成。下一步：重新打开终端以加载新配置。"
+  fi
   if [[ $PLATFORM == linux ]]; then
     info "可选：把 zsh 设为默认 shell —— chsh -s \"\$(command -v zsh)\""
   fi
@@ -1012,6 +1084,13 @@ main() {
   fi
 
   print_summary
+
+  # mise install 以非零结束就说明工具有没装上的（即使列不出具体是哪个），
+  # 以退出码 1 结束：配置链接、本机文件、安装后钩子等已完成，人与自动化都能
+  # 从退出码发现问题；解决后重新运行脚本即可补装（幂等）
+  if (( TOOLS_INSTALL_FAILED == 1 )); then
+    exit 1
+  fi
 }
 
 main "$@"

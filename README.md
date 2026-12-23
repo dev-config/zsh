@@ -55,7 +55,7 @@ cd zsh && ./install.sh
 3. 生成不入库的本机专属文件（`local.zsh`、git 的 `os.conf` / `identity.conf` 等）
 4. 用 mise 安装清单里的 CLI 工具；macOS 再用 Homebrew Bundle 装字体与应用；最后运行安装后钩子（如存在）
 
-不想执行某一步时用 `--skip`，取值：`zsh, mise, install, brew, ghostty, personal, hook`。安装完成后重新打开终端；Linux 可选把 zsh 设为默认 shell：`chsh -s "$(command -v zsh)"`。
+不想执行某一步时用 `--skip`，取值：`zsh, mise, install, brew, ghostty, personal, hook`。安装完成后重新打开终端；Linux 可选把 zsh 设为默认 shell：`chsh -s "$(command -v zsh)"`。某个工具装不上时安装不会中断：其余步骤照常完成，小结里列出没装上的工具，脚本以退出码 1 结束；解决后重新运行即可补装。
 
 ### Windows
 
@@ -91,7 +91,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File install.ps1
 5. 把当前用户的执行策略设为 `RemoteSigned`（默认的 `Restricted` 下 profile 不会被加载）
 6. 安装 mise 与清单里的 CLI 工具；从 PowerShell Gallery 安装 PSFzf 模块；最后运行安装后钩子（如存在）
 
-不想执行某一步时用 `-Skip`，取值：`profile, policy, mise, terminal, font, module, personal, tools, hook`。安装完成后重新打开 PowerShell 窗口。
+不想执行某一步时用 `-Skip`，取值：`profile, policy, mise, terminal, font, module, personal, tools, hook`。安装完成后重新打开 PowerShell 窗口。某个工具装不上时安装不会中断：其余步骤照常完成，小结里列出没装上的工具，脚本以退出码 1 结束；解决后重新运行即可补装。
 
 两个脚本都支持预演（`--dry-run` / `-DryRun`）、幂等重跑与撤销；撤销时只恢复最新的一个备份，更旧的备份保留。
 
@@ -242,6 +242,7 @@ macOS / Linux 建软链；Windows 建 NTFS 目录 junction（不需要管理员�
 - macOS 一端按 Apple Silicon（arm64）维护，真实安装只在 arm64 上验证；Intel 的 runner 只用来跑第 1、2 层测试。Intel Mac 不在支持范围内：Homebrew 已不再支持 Intel 版 macOS，atuin 也没有 x64 构建。
 - mise 的 `use_versions_host` 这类会触发 GitHub 匿名限流的设置没有放进模板；需要时写在不入库的 `.config/mise/config.local.toml` 里。
 - mise 默认拒绝安装周下载量低于 1000 的 npm 包（供应链保护），并且会中止整个工具安装。个人要用、但不适合放进模板的工具，写在不入库的 `.config/mise/config.local.toml` 里；被拒的包需要显式批准，例如 `"npm:某工具" = { version = "latest", allow_low_downloads = true }`，批准前先核实包名和发布者。
+- mise 可以给单个工具限定操作系统（`os`），但不能限定 CPU 架构。某个平台没有预编译包的工具不要放进模板，写在不入库的 `.config/mise/config.local.toml` 里；例如 swag 的最新版没有 Linux arm64 的包。
 - 极简的 Linux 镜像里，mise 安装的 node 26+ 需要 `libatomic1`。
 - LinearMouse 的真实配置不入库，仓库里只有脱敏示例；从旧版本迁移时需要自己把 `linearmouse.json` 从备份拷回来。
 

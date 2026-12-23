@@ -169,6 +169,10 @@ $script:SkipSteps = @{}       # 跳过的步骤集合（小写键），Main 里�
 $script:DevIsWindowsTarget = $IsWindows
 # 本次运行是否安装了 mise 或 mise 工具（决定小结里的 PATH 提示）
 $script:MiseOrToolsInstalled = $false
+# 没有装上的 mise 工具（每项「名字 版本」）；非空时小结里列出
+$script:FailedTools = @()
+# mise install 以非零退出码结束（即使列不出具体工具，最后也以退出码 1 结束）
+$script:ToolsInstallFailed = $false
 
 # links.tsv 解析结果与小结记录
 $script:Linked = @()          # 已链接（目标）
@@ -1388,6 +1392,56 @@ function Add-DevMiseEnvironment {
 # 目录下执行：mise 会把当前目录的 mise.toml 当成项目配置，仓库里正好有自己
 # 的一份，在仓库目录里执行会让仓库自己的工具集盖过配置里的全局工具集。
 
+function Get-DevMissingTool {
+    # 问 mise 哪些工具还没装上（mise ls --missing），返回「名字 版本」字符串
+    # 数组（去重）。与 mise install 一样必须在安装目标目录下执行（见本节开头
+    # 注释），执行后回到原目录。给了 ToolNames 时只保留被点名的工具（等于
+    # 工具名、或以「工具名@」开头；npm:@scope/pkg 这种名字里本来就含 @，不能
+    # 用「去掉 @ 后面的部分」来比较）。整个函数自己出错（例如 mise 执行不了）
+    # 时返回空数组而不是抛错。
+    param([string]$MisePath, [string[]]$ToolNames)
+    $failed = @()
+    try {
+        # 不能在仓库目录里执行；Push-Location 失败时 finally 不会执行多余的 Pop
+        Push-Location -LiteralPath $script:InstallHome
+        try {
+            $lines = @(& $MisePath ls --missing 2>$null)
+        } finally {
+            Pop-Location
+        }
+        foreach ($line in $lines) {
+            # 去掉 ANSI 颜色码（mise 在终端里会带颜色输出），再按空白切分：
+            # 第一个词是工具名、第二个词是版本、第三个词以 (missing) 开头
+            $clean = [string]$line -replace '\x1b\[[0-9;]*[A-Za-z]', ''
+            $words = @($clean -split '\s+' | Where-Object { $_ -ne '' })
+            if ($words.Count -lt 3 -or -not $words[2].StartsWith('(missing)')) {
+                continue
+            }
+            $name = $words[0]
+            $version = $words[1]
+            if ($null -ne $ToolNames -and $ToolNames.Count -gt 0) {
+                $named = $false
+                foreach ($t in $ToolNames) {
+                    if ($t -ceq $name -or $t.StartsWith($name + '@', [StringComparison]::Ordinal)) {
+                        $named = $true
+                        break
+                    }
+                }
+                if (-not $named) {
+                    continue
+                }
+            }
+            $item = '{0} {1}' -f $name, $version
+            if ($failed -notcontains $item) {
+                $failed = $failed + @($item)
+            }
+        }
+    } catch {
+        return @()
+    }
+    return $failed
+}
+
 function Add-DevMiseTool {
     param([string]$MisePath, [string[]]$ToolNames)
 
@@ -1416,7 +1470,19 @@ function Add-DevMiseTool {
         Pop-Location
     }
     if ($LASTEXITCODE -ne 0) {
-        Write-DevFatal ('mise install 失败（退出码 {0}）' -f $LASTEXITCODE)
+        # 个别工具装不上不该让整个安装半途而废：mise 已经把能装的都装了，这里
+        # 记下没装上的工具，继续后面的步骤；小结里列出，最后以退出码 1 结束。
+        # Get-DevMissingTool 会重置 $LASTEXITCODE，退出码先存下来。
+        $installExit = $LASTEXITCODE
+        $script:ToolsInstallFailed = $true
+        $script:FailedTools = @(Get-DevMissingTool -MisePath $MisePath -ToolNames $ToolNames)
+        if ($script:FailedTools.Count -gt 0) {
+            Write-DevWarn ('有 {0} 个工具没有装上（原因见上方 mise 的输出）: {1}' -f $script:FailedTools.Count, ($script:FailedTools -join ' '))
+        } else {
+            Write-DevWarn ('mise install 以退出码 {0} 结束，但没有列出没装上的工具；原因见上方 mise 的输出' -f $installExit)
+        }
+        $script:MiseOrToolsInstalled = $true
+        return
     }
     $script:MiseOrToolsInstalled = $true
 }
@@ -1490,11 +1556,20 @@ function Show-DevSummary {
     if ($script:MiseOrToolsInstalled) {
         Write-DevInfo '重新打开 PowerShell 窗口后，mise 管理的工具才会出现在 PATH 里。'
     }
+    if ($script:FailedTools.Count -gt 0) {
+        Write-DevWarn '以下工具没有装上（退出码将为 1；解决后重新运行安装脚本即可补装）:'
+        foreach ($item in $script:FailedTools) {
+            Write-DevWarn "  $item"
+        }
+    }
+    # mise install 失败就说明工具有没装上的（即使列不出具体是哪个），完成提示
+    # 改为「其余步骤已完成。」；文件末尾据此以退出码 1 结束
+    $doneText = if ($script:ToolsInstallFailed) { '其余步骤已完成。' } else { '完成。' }
     # 存根文件在本次运行结束后存在（新写入或本来就在）时，提示重新打开窗口
     if (Test-DevEntryPresent -Path (Get-DevProfilePath)) {
-        Write-DevInfo '完成。下一步：重新打开 PowerShell 窗口以加载新配置。'
+        Write-DevInfo ('{0}下一步：重新打开 PowerShell 窗口以加载新配置。' -f $doneText)
     } else {
-        Write-DevInfo '完成。'
+        Write-DevInfo $doneText
     }
 }
 
@@ -1786,6 +1861,12 @@ if ($env:DEV_CONFIG_INSTALL_LIBRARY -eq '1') {
 
 try {
     Main
+    # mise install 失败就说明工具有没装上的（即使列不出具体是哪个），以退出码 1
+    # 结束：其余步骤都已完成，解决后重新运行脚本即可补装（幂等）。管道模式
+    # （脚本被 iex 执行，$PSCommandPath 为空）不能 exit，否则会关掉使用者的会话。
+    if ($script:ToolsInstallFailed -and $PSCommandPath) {
+        exit 1
+    }
 } catch {
     if ($script:DevStopped) {
         # 本脚本主动报的错：只打印那一行消息

@@ -577,7 +577,9 @@ try {
 // ---------------------------------------------------------------------------
 
 // 写一个 bash 假 mise 到 binDir：把参数逐行、当前目录、所有 MISE_* 开头的
-// 环境变量写进 FAKE_MISE_LOG 指向的文件，然后以 FAKE_MISE_EXIT（默认 0）退出
+// 环境变量写进 FAKE_MISE_LOG 指向的文件；参数恰好是 ls --missing 时，把
+// FAKE_MISE_MISSING 的内容（多行字符串）原样打印到 stdout 后，以
+// FAKE_MISE_LS_EXIT（默认 0）退出；其余情况以 FAKE_MISE_EXIT（默认 0）退出
 function writeFakeMise(binDir) {
   mkdirSync(binDir, { recursive: true });
   const misePath = path.join(binDir, 'mise');
@@ -588,6 +590,13 @@ function writeFakeMise(binDir) {
     'done',
     "printf 'cwd: %s\\n' \"$(pwd)\" >> \"$FAKE_MISE_LOG\"",
     "env | grep '^MISE_' | sort >> \"$FAKE_MISE_LOG\"",
+    'if [ "$#" -eq 2 ] && [ "$1" = ls ] && [ "$2" = --missing ]; then',
+    "  printf '%s' \"$FAKE_MISE_MISSING\"",
+    "  if [ -n \"$FAKE_MISE_MISSING\" ] && [ \"${FAKE_MISE_MISSING%$'\\n'}\" = \"$FAKE_MISE_MISSING\" ]; then",
+    "    printf '\\n'",
+    '  fi',
+    '  exit "${FAKE_MISE_LS_EXIT:-0}"',
+    'fi',
     'exit "${FAKE_MISE_EXIT:-0}"',
   ].join('\n');
   writeFileSync(misePath, script, { mode: 0o755 });
@@ -647,23 +656,93 @@ Add-DevMiseTool -MisePath '${misePath}' -ToolNames @()
   );
 });
 
-// 假 mise 以退出码 2 结束 -> 致命错误，消息含「退出码 2」
-test('步骤 tools：mise install 失败时报致命错误', { skip: SKIP_TOOLS }, () => {
+// 打印 RESULT JSON 的 PowerShell 前导：调用 Add-DevMiseTool（不抛错时 error
+// 为 $null，抛错时记下异常消息），并带上要断言的 $script: 状态变量
+function toolsResultBody(misePath, toolNamesLiteral) {
+  return `
+$result = @{ error = $null }
+try {
+    Add-DevMiseTool -MisePath '${misePath}' -ToolNames ${toolNamesLiteral}
+} catch {
+    $result.error = $_.Exception.Message
+}
+$result.toolsInstallFailed = $script:ToolsInstallFailed
+$result.failedTools = @($script:FailedTools)
+$result.miseOrToolsInstalled = $script:MiseOrToolsInstalled
+Write-Output ('RESULT ' + ($result | ConvertTo-Json -Compress))
+`;
+}
+
+// 假 mise 装工具失败（install 退出码 2）且问不出没装上的工具（ls --missing 以
+// 退出码 3 结束、没有输出）：不抛错，给出笼统提示；ToolsInstallFailed 置位、
+// FailedTools 为空、MiseOrToolsInstalled 置位；ls --missing 在安装目标目录下执行
+test('步骤 tools：mise install 失败时不抛错并给出笼统提示', { skip: SKIP_TOOLS }, () => {
   const { tmp, repo, home } = setup();
   const misePath = writeFakeMise(path.join(home, '.local', 'bin'));
   const log = path.join(tmp, 'mise.log');
-  const body = libPreamble(repo, home, `
-try {
-    Add-DevMiseTool -MisePath '${misePath}' -ToolNames @('starship')
-    Write-Output 'RESULT NO_ERROR'
-} catch {
-    Write-Output ('RESULT ' + (@{ caught = $_.Exception.Message } | ConvertTo-Json -Compress))
-}
-`);
-  const r = runLibrary(repo, home, body, { FAKE_MISE_LOG: log, FAKE_MISE_EXIT: '2' });
+  const body = libPreamble(repo, home, toolsResultBody(misePath, "@('starship')"));
+  const r = runLibrary(repo, home, body, {
+    FAKE_MISE_LOG: log,
+    FAKE_MISE_EXIT: '2',
+    FAKE_MISE_LS_EXIT: '3',
+    FAKE_MISE_MISSING: '',
+  });
   assert.equal(r.status, 0, `runLibrary 失败:\n${r.stdout}${r.stderr}`);
   const result = parseResult(r.stdout);
-  assert.ok(result.caught && result.caught.includes('退出码 2'), `异常消息应含「退出码 2」: ${result.caught}`);
+  assert.ok(result.error === null, `调用不应抛错: ${JSON.stringify(result)}`);
+  assert.equal(result.toolsInstallFailed, true, `ToolsInstallFailed 应为 $true: ${r.stdout}`);
+  assert.deepEqual(result.failedTools, [], `FailedTools 应为空数组: ${r.stdout}`);
+  assert.equal(result.miseOrToolsInstalled, true, `MiseOrToolsInstalled 应为 $true: ${r.stdout}`);
+  assert.ok(r.stderr.includes('没有列出没装上的工具'), `stderr 应包含笼统提示: ${r.stderr}`);
+  assert.ok(r.stderr.includes('退出码 2'), `stderr 应包含 退出码 2: ${r.stderr}`);
+  // install starship 之后问了 ls --missing，且执行 ls 时在安装目标目录下
+  const lines = readFakeMiseLog(log);
+  const installIdx = lines.indexOf('arg: install');
+  const starshipIdx = lines.indexOf('arg: starship');
+  const lsIdx = lines.indexOf('arg: ls');
+  const missingIdx = lines.indexOf('arg: --missing');
+  assert.ok(
+    installIdx >= 0 && starshipIdx === installIdx + 1,
+    `假 mise 应先收到 install starship:\n${lines.join('\n')}`,
+  );
+  assert.ok(
+    lsIdx > starshipIdx && missingIdx === lsIdx + 1,
+    `install 之后应出现 ls --missing:\n${lines.join('\n')}`,
+  );
+  assert.equal(
+    lines[missingIdx + 1],
+    `cwd: ${home}`,
+    `执行 ls 时应在安装目标目录下:\n${lines.join('\n')}`,
+  );
+});
+
+// 假 mise 装工具失败（install 退出码 1），ls --missing 列出三个没装上的工具、
+// 这次只点名 starship 与 ripgrep：记下这两项（不含没被点名的 zoxide），不抛错，
+// 继续把 MiseOrToolsInstalled 置位
+test('步骤 tools：mise install 失败时记下点名的工具并继续', { skip: SKIP_TOOLS }, () => {
+  const { tmp, repo, home } = setup();
+  const misePath = writeFakeMise(path.join(home, '.local', 'bin'));
+  const log = path.join(tmp, 'mise.log');
+  const body = libPreamble(repo, home, toolsResultBody(misePath, "@('starship','ripgrep')"));
+  const r = runLibrary(repo, home, body, {
+    FAKE_MISE_LOG: log,
+    FAKE_MISE_EXIT: '1',
+    FAKE_MISE_MISSING:
+      'starship  1.2.3 (missing)  cfg  latest\n'
+      + 'zoxide  0.11.0 (missing)  cfg  latest\n'
+      + 'ripgrep  16.0.0 (missing)  cfg  latest',
+  });
+  assert.equal(r.status, 0, `runLibrary 失败:\n${r.stdout}${r.stderr}`);
+  const result = parseResult(r.stdout);
+  assert.ok(result.error === null, `调用不应抛错: ${JSON.stringify(result)}`);
+  assert.equal(result.toolsInstallFailed, true, `ToolsInstallFailed 应为 $true: ${r.stdout}`);
+  assert.deepEqual(
+    result.failedTools,
+    ['starship 1.2.3', 'ripgrep 16.0.0'],
+    `FailedTools 应恰为两项点名工具（不含 zoxide）: ${r.stdout}`,
+  );
+  assert.ok(r.stderr.includes('有 2 个工具没有装上'), `stderr 应包含 有 2 个工具没有装上: ${r.stderr}`);
+  assert.equal(result.miseOrToolsInstalled, true, `MiseOrToolsInstalled 应为 $true: ${r.stdout}`);
 });
 
 // -DryRun：假 mise 不被调用（日志不存在），stdout 有含 mise install 的计划

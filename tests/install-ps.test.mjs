@@ -1109,7 +1109,9 @@ test('第 2 层：DEV_CONFIG_SKIP 在管道模式下生效', { skip: SKIP_PIPE }
 // ---------------------------------------------------------------------------
 
 // 写一个 bash 假 mise 到 binDir：把参数逐行、当前目录、所有 MISE_* 开头的
-// 环境变量写进 FAKE_MISE_LOG 指向的文件，然后以 FAKE_MISE_EXIT（默认 0）退出
+// 环境变量写进 FAKE_MISE_LOG 指向的文件；参数恰好是 ls --missing 时，把
+// FAKE_MISE_MISSING 的内容（多行字符串）原样打印到 stdout 后以 0 退出；
+// 否则以 FAKE_MISE_EXIT（默认 0）退出
 function writeFakeMise(binDir) {
   mkdirSync(binDir, { recursive: true });
   const misePath = path.join(binDir, 'mise');
@@ -1120,6 +1122,13 @@ function writeFakeMise(binDir) {
     'done',
     "printf 'cwd: %s\\n' \"$(pwd)\" >> \"$FAKE_MISE_LOG\"",
     "env | grep '^MISE_' | sort >> \"$FAKE_MISE_LOG\"",
+    'if [ "$#" -eq 2 ] && [ "$1" = ls ] && [ "$2" = --missing ]; then',
+    "  printf '%s' \"$FAKE_MISE_MISSING\"",
+    "  if [ -n \"$FAKE_MISE_MISSING\" ] && [ \"${FAKE_MISE_MISSING%$'\\n'}\" = \"$FAKE_MISE_MISSING\" ]; then",
+    "    printf '\\n'",
+    '  fi',
+    '  exit 0',
+    'fi',
     'exit "${FAKE_MISE_EXIT:-0}"',
   ].join('\n');
   writeFileSync(misePath, script, { mode: 0o755 });
@@ -1214,6 +1223,221 @@ test('第 2 层：安装后钩子被执行', { skip: SKIP_NO_PWSH }, () => {
   assert.ok(r.stdout.includes('运行安装后钩子'), `stdout 应包含 运行安装后钩子:\n${r.stdout}`);
   assert.ok(existsSync(marker), '钩子应被执行（写出标记文件）');
   assert.ok(readFileSync(marker, 'utf8').includes('hook ran'), '标记文件内容应来自钩子');
+});
+
+// 36. 假 mise 装工具失败（退出码 1）：不中止——本机专属文件照常生成、安装后
+//     钩子照常执行，小结列出没装上的工具（含 ANSI 颜色码的那行也能解析出），
+//     stdout 有「其余步骤已完成」，最后以退出码 1 结束；mise install 失败后
+//     还问了 mise ls --missing，且是在安装目标目录下问的
+test('第 2 层：假 mise 装工具失败时继续完成并以退出码 1 结束', { skip: SKIP_FAKE_MISE }, () => {
+  const { tmp, repo, home } = setup();
+  writeFakeMise(path.join(home, '.local', 'bin'));
+  const marker = path.join(tmp, 'hook-marker.txt');
+  mkdirSync(path.join(repo, 'local'));
+  writeFileSync(
+    path.join(repo, 'local', 'after-install.ps1'),
+    `Set-Content -LiteralPath '${marker}' -Value 'hook ran'\n`,
+  );
+  const log = path.join(tmp, 'mise.log');
+  const r = installPs1(
+    repo,
+    home,
+    [],
+    {
+      FAKE_MISE_LOG: log,
+      FAKE_MISE_EXIT: '1',
+      FAKE_MISE_MISSING:
+        'swag  2.0.0-rc6 (missing)  /home/u/.config/mise/config.toml  latest\n'
+        + '\x1b[32mnpm:serve\x1b[0m  14.2.8 (missing)  /home/u/.config/mise/config.toml  latest',
+    },
+  );
+  assert.equal(r.status, 1, `应以退出码 1 结束:\n${r.stdout}${r.stderr}`);
+  const err = stripAnsi(r.stderr);
+  assert.ok(err.includes('没有装上'), `stderr 应包含 没有装上: ${err}`);
+  assert.ok(err.includes('swag 2.0.0-rc6'), `stderr 应包含 swag 2.0.0-rc6: ${err}`);
+  assert.ok(err.includes('npm:serve 14.2.8'), `stderr 应包含 npm:serve 14.2.8: ${err}`);
+  // 后续步骤确实执行了：本机专属文件已生成、安装后钩子被执行
+  assert.ok(
+    existsSync(path.join(home, '.config', 'git', 'os.conf')),
+    '本机专属文件应已生成（os.conf）',
+  );
+  assert.ok(
+    existsSync(path.join(home, '.config', 'git', 'identity.conf')),
+    '本机专属文件应已生成（identity.conf）',
+  );
+  assert.ok(existsSync(marker), '安装后钩子应被执行（写出标记文件）');
+  assert.ok(r.stdout.includes('其余步骤已完成'), `stdout 应包含 其余步骤已完成:\n${r.stdout}`);
+  // install 之后出现了 ls --missing，且执行 ls 时在安装目标目录下
+  const lines = readFakeMiseLog(log);
+  const installIdx = lines.indexOf('arg: install');
+  const lsIdx = lines.indexOf('arg: ls');
+  const missingIdx = lines.indexOf('arg: --missing');
+  assert.ok(installIdx >= 0, `假 mise 应先收到 install:\n${lines.join('\n')}`);
+  assert.ok(
+    lsIdx > installIdx && missingIdx === lsIdx + 1,
+    `install 之后应出现 ls --missing:\n${lines.join('\n')}`,
+  );
+  assert.equal(
+    lines[missingIdx + 1],
+    `cwd: ${home}`,
+    `执行 ls 时应在安装目标目录下:\n${lines.join('\n')}`,
+  );
+});
+
+// 37. -Tools swag,node：mise ls --missing 把配置里所有没装上的工具都列出来时，
+//     只报告这次点名的 swag 与 node，不报告没被点名的 ripgrep
+test('第 2 层：-Tools 时只报告点名的工具', { skip: SKIP_FAKE_MISE }, () => {
+  const { tmp, repo, home } = setup();
+  writeFakeMise(path.join(home, '.local', 'bin'));
+  const log = path.join(tmp, 'mise.log');
+  const r = installPs1(
+    repo,
+    home,
+    ['-Skip', 'personal,hook', '-Tools', 'swag,node'],
+    {
+      FAKE_MISE_LOG: log,
+      FAKE_MISE_EXIT: '1',
+      FAKE_MISE_MISSING:
+        'swag  2.0.0-rc6 (missing)  cfg  latest\n'
+        + 'node  22.24.0 (missing)  cfg  22\n'
+        + 'ripgrep  14.1.1 (missing)  cfg  latest',
+    },
+  );
+  assert.equal(r.status, 1, `应以退出码 1 结束:\n${r.stdout}${r.stderr}`);
+  const err = stripAnsi(r.stderr);
+  assert.ok(err.includes('swag 2.0.0-rc6'), `stderr 应包含 swag 2.0.0-rc6: ${err}`);
+  assert.ok(err.includes('node 22.24.0'), `stderr 应包含 node 22.24.0: ${err}`);
+  assert.ok(!err.includes('ripgrep'), `stderr 不应包含没被点名的 ripgrep: ${err}`);
+});
+
+// 38. mise install 失败但问不出没装上的工具（ls --missing 没有输出）：给出笼统
+//     提示，其余步骤照常完成，仍以退出码 1 结束
+test('第 2 层：列不出没装上的工具时给出笼统提示', { skip: SKIP_FAKE_MISE }, () => {
+  const { tmp, repo, home } = setup();
+  writeFakeMise(path.join(home, '.local', 'bin'));
+  const log = path.join(tmp, 'mise.log');
+  const r = installPs1(
+    repo,
+    home,
+    ['-Skip', 'personal,hook'],
+    { FAKE_MISE_LOG: log, FAKE_MISE_EXIT: '1', FAKE_MISE_MISSING: '' },
+  );
+  assert.equal(r.status, 1, `应以退出码 1 结束:\n${r.stdout}${r.stderr}`);
+  assert.ok(
+    stripAnsi(r.stderr).includes('没有列出没装上的工具'),
+    `stderr 应包含笼统提示: ${stripAnsi(r.stderr)}`,
+  );
+  assert.ok(r.stdout.includes('其余步骤已完成'), `stdout 应包含 其余步骤已完成:\n${r.stdout}`);
+});
+
+// 39. -Tools node@22：点名带版本号也能对上（按「工具名@开头」匹配），没被
+//     点名的 ripgrep 不报
+test('第 2 层：点名时带版本号也能对上', { skip: SKIP_FAKE_MISE }, () => {
+  const { tmp, repo, home } = setup();
+  writeFakeMise(path.join(home, '.local', 'bin'));
+  const log = path.join(tmp, 'mise.log');
+  const r = installPs1(
+    repo,
+    home,
+    ['-Skip', 'personal,hook', '-Tools', 'node@22'],
+    {
+      FAKE_MISE_LOG: log,
+      FAKE_MISE_EXIT: '1',
+      FAKE_MISE_MISSING:
+        'node  22.24.0 (missing)  cfg  22\n'
+        + 'ripgrep  14.1.1 (missing)  cfg  latest',
+    },
+  );
+  assert.equal(r.status, 1, `应以退出码 1 结束:\n${r.stdout}${r.stderr}`);
+  const err = stripAnsi(r.stderr);
+  assert.ok(err.includes('node 22.24.0'), `stderr 应包含 node 22.24.0: ${err}`);
+  assert.ok(!err.includes('ripgrep'), `stderr 不应包含没被点名的 ripgrep: ${err}`);
+});
+
+// 40. 同一个工具缺多个版本：不同版本各报一行，完全相同的行只报一次
+test('第 2 层：同一个工具缺两个版本只报一次', { skip: SKIP_FAKE_MISE }, () => {
+  // 场景 1：node 缺 22.24.0 与 20.0.0 两个版本，其中 22.24.0 出现两次
+  {
+    const { tmp, repo, home } = setup();
+    writeFakeMise(path.join(home, '.local', 'bin'));
+    const log = path.join(tmp, 'mise.log');
+    const r = installPs1(
+      repo,
+      home,
+      ['-Skip', 'personal,hook'],
+      {
+        FAKE_MISE_LOG: log,
+        FAKE_MISE_EXIT: '1',
+        FAKE_MISE_MISSING:
+          'node  22.24.0 (missing)  cfg  22\n'
+          + 'node  20.0.0 (missing)  cfg  20\n'
+          + 'node  22.24.0 (missing)  cfg  22',
+      },
+    );
+    assert.equal(r.status, 1, `应以退出码 1 结束:\n${r.stdout}${r.stderr}`);
+    const err = stripAnsi(r.stderr);
+    assert.ok(err.includes('有 2 个工具没有装上'), `stderr 应报告 2 个工具:\n${err}`);
+    assert.equal(
+      (err.match(/^WARNING:\s+node 22\.24\.0$/gm) ?? []).length,
+      1,
+      `node 22.24.0 在小结里应只出现一行:\n${err}`,
+    );
+    assert.equal(
+      (err.match(/^WARNING:\s+node 20\.0\.0$/gm) ?? []).length,
+      1,
+      `node 20.0.0 在小结里应只出现一行:\n${err}`,
+    );
+  }
+  // 场景 2：两行完全相同 -> 只报一次
+  {
+    const { tmp, repo, home } = setup();
+    writeFakeMise(path.join(home, '.local', 'bin'));
+    const log = path.join(tmp, 'mise.log');
+    const r = installPs1(
+      repo,
+      home,
+      ['-Skip', 'personal,hook'],
+      {
+        FAKE_MISE_LOG: log,
+        FAKE_MISE_EXIT: '1',
+        FAKE_MISE_MISSING:
+          'node  22.24.0 (missing)  cfg  22\n'
+          + 'node  22.24.0 (missing)  cfg  22',
+      },
+    );
+    assert.equal(r.status, 1, `应以退出码 1 结束:\n${r.stdout}${r.stderr}`);
+    const err = stripAnsi(r.stderr);
+    assert.ok(err.includes('有 1 个工具没有装上'), `stderr 应报告 1 个工具:\n${err}`);
+    assert.equal(
+      (err.match(/^WARNING:\s+node 22\.24\.0$/gm) ?? []).length,
+      1,
+      `完全相同的两行应只报一次:\n${err}`,
+    );
+  }
+});
+
+// 41. -Tools npm:@scope/pkg：名字里本来就含 @ 的工具按「工具名@开头」匹配，
+//     点名匹配不被名字里的 @ 搞乱——报告点名的 npm:@scope/pkg，不报告 npm:serve
+test('第 2 层：-Tools 点名 npm:@scope/pkg 不被名字里的 @ 搞乱', { skip: SKIP_FAKE_MISE }, () => {
+  const { tmp, repo, home } = setup();
+  writeFakeMise(path.join(home, '.local', 'bin'));
+  const log = path.join(tmp, 'mise.log');
+  const r = installPs1(
+    repo,
+    home,
+    ['-Skip', 'personal,hook', '-Tools', 'npm:@scope/pkg'],
+    {
+      FAKE_MISE_LOG: log,
+      FAKE_MISE_EXIT: '1',
+      FAKE_MISE_MISSING:
+        'npm:@scope/pkg  1.2.3 (missing)  cfg  latest\n'
+        + 'npm:serve  14.2.8 (missing)  cfg  latest',
+    },
+  );
+  assert.equal(r.status, 1, `应以退出码 1 结束:\n${r.stdout}${r.stderr}`);
+  const err = stripAnsi(r.stderr);
+  assert.ok(err.includes('npm:@scope/pkg 1.2.3'), `stderr 应包含 npm:@scope/pkg 1.2.3: ${err}`);
+  assert.ok(!err.includes('npm:serve 14.2.8'), `stderr 不应包含 npm:serve 14.2.8: ${err}`);
 });
 
 // ---------------------------------------------------------------------------

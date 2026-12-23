@@ -83,6 +83,54 @@ function pathExistsAny(p) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 假 mise：验证 mise install 失败时脚本继续完成其余步骤并以退出码 1 结束。
+// 只在非 Windows 上使用（bash 脚本按 shebang 执行）；本文件 Windows 上整组跳过。
+// ---------------------------------------------------------------------------
+
+// 写一个 bash 假 mise 到 binDir（可执行）：把参数逐行、当前目录写进
+// FAKE_MISE_LOG 指向的文件；参数恰好是 ls --missing 时，把 FAKE_MISE_MISSING
+// 的内容（多行字符串）原样打印到 stdout 后以 0 退出；否则以
+// FAKE_MISE_EXIT（默认 0）退出
+function writeFakeMise(binDir) {
+  mkdirSync(binDir, { recursive: true });
+  const misePath = path.join(binDir, 'mise');
+  const script = [
+    '#!/usr/bin/env bash',
+    'for a in "$@"; do',
+    "  printf 'arg: %s\\n' \"$a\" >> \"$FAKE_MISE_LOG\"",
+    'done',
+    "printf 'cwd: %s\\n' \"$(pwd)\" >> \"$FAKE_MISE_LOG\"",
+    'if [ "$#" -eq 2 ] && [ "$1" = ls ] && [ "$2" = --missing ]; then',
+    "  printf '%s' \"$FAKE_MISE_MISSING\"",
+    "  if [ -n \"$FAKE_MISE_MISSING\" ] && [ \"${FAKE_MISE_MISSING%$'\\n'}\" = \"$FAKE_MISE_MISSING\" ]; then",
+    "    printf '\\n'",
+    '  fi',
+    '  exit 0',
+    'fi',
+    'exit "${FAKE_MISE_EXIT:-0}"',
+  ].join('\n');
+  writeFileSync(misePath, script, { mode: 0o755 });
+  return misePath;
+}
+
+// 读取假 mise 的日志（去掉末尾空行）
+function readFakeMiseLog(logPath) {
+  return readFileSync(logPath, 'utf8').split('\n').filter((l) => l !== '');
+}
+
+// 假 mise 场景下 installSh 的额外环境变量：把 bin 目录加到 PATH 最前面
+// （hermeticEnv 的原 PATH 原样接在后面），并传入假 mise 的日志与行为变量
+function fakeMiseEnv(binDir, { log, missing, exit } = {}) {
+  const extra = {
+    PATH: `${binDir}:${hermeticEnv('/').PATH}`,
+  };
+  if (log !== undefined) extra.FAKE_MISE_LOG = log;
+  if (missing !== undefined) extra.FAKE_MISE_MISSING = missing;
+  if (exit !== undefined) extra.FAKE_MISE_EXIT = String(exit);
+  return extra;
+}
+
 // 递归收集 root 下的软链（相对路径；软链本身不深入）
 function listSymlinks(root) {
   const out = [];
@@ -482,6 +530,237 @@ test('第 2 层：.zshenv 经软链加载后 DEV_CONFIG_ROOT 指向仓库', { sk
     realpathSync(repo),
     'DEV_CONFIG_ROOT 应等于仓库副本的真实路径',
   );
+});
+
+// ---------------------------------------------------------------------------
+// 12.5 假 mise：install 步骤失败时继续完成其余步骤，小结列出没装上的工具，
+//      最后以退出码 1 结束（与 install.ps1 一侧的用例对应）
+// ---------------------------------------------------------------------------
+
+// 完整安装的参数：personal（本机文件）与 hook（安装后钩子）不跳过，供断言
+// 「后续步骤确实执行了」；zsh 已在镜像里 / --skip 只是保险
+const FAKE_MISE_ARGS = ['--platform', 'linux', '--yes', '--skip', 'zsh'];
+// 只关心 tools 步骤的参数：personal 与 hook 跳过，缩小用面
+const FAKE_MISE_TOOLS_ONLY_ARGS = ['--platform', 'linux', '--yes', '--skip', 'zsh,personal,hook'];
+
+// 假 mise 装工具失败（退出码 1）：不中止——本机专属文件照常生成、安装后钩子
+// 照常执行，小结列出没装上的工具（含 ANSI 颜色码的那行也能解析出），stdout
+// 有「其余步骤已完成」，最后以退出码 1 结束；mise install 失败后还问了
+// mise ls --missing，且是在安装目标目录下问的
+test('第 2 层：假 mise 装工具失败时继续完成并以退出码 1 结束', { skip: SKIP_ON_WINDOWS }, () => {
+  const { tmp, repo, home } = setup();
+  const binDir = path.join(tmp, 'bin');
+  writeFakeMise(binDir);
+  const marker = path.join(tmp, 'hook-marker.txt');
+  mkdirSync(path.join(repo, 'local'));
+  writeFileSync(
+    path.join(repo, 'local', 'after-install.sh'),
+    `#!/bin/sh\necho 'hook ran' > '${marker}'\n`,
+    { mode: 0o755 },
+  );
+  const log = path.join(tmp, 'mise.log');
+  const r = installSh(
+    repo,
+    home,
+    FAKE_MISE_ARGS,
+    fakeMiseEnv(binDir, {
+      log,
+      exit: 1,
+      missing:
+        'swag  2.0.0-rc6 (missing)  /home/u/.config/mise/config.toml  latest\n'
+        + '\x1b[32mnpm:serve\x1b[0m  14.2.8 (missing)  /home/u/.config/mise/config.toml  latest',
+    }),
+  );
+  assert.equal(r.status, 1, `应以退出码 1 结束:\n${r.stdout}${r.stderr}`);
+  assert.ok(r.stderr.includes('没有装上'), `stderr 应包含 没有装上: ${r.stderr}`);
+  assert.ok(r.stderr.includes('swag 2.0.0-rc6'), `stderr 应包含 swag 2.0.0-rc6: ${r.stderr}`);
+  assert.ok(r.stderr.includes('npm:serve 14.2.8'), `stderr 应包含 npm:serve 14.2.8: ${r.stderr}`);
+  // 后续步骤确实执行了：本机专属文件已生成、安装后钩子被执行
+  assert.ok(
+    existsSync(path.join(home, '.config', 'git', 'os.conf')),
+    '本机专属文件应已生成（os.conf）',
+  );
+  assert.ok(
+    existsSync(path.join(home, '.config', 'git', 'identity.conf')),
+    '本机专属文件应已生成（identity.conf）',
+  );
+  assert.ok(existsSync(marker), '安装后钩子应被执行（写出标记文件）');
+  assert.ok(r.stdout.includes('其余步骤已完成'), `stdout 应包含 其余步骤已完成:\n${r.stdout}`);
+  // install 之后出现了 ls --missing，且执行 ls 时在安装目标目录下
+  const lines = readFakeMiseLog(log);
+  const installIdx = lines.indexOf('arg: install');
+  const lsIdx = lines.indexOf('arg: ls');
+  const missingIdx = lines.indexOf('arg: --missing');
+  assert.ok(installIdx >= 0, `假 mise 应先收到 install:\n${lines.join('\n')}`);
+  assert.ok(
+    lsIdx > installIdx && missingIdx === lsIdx + 1,
+    `install 之后应出现 ls --missing:\n${lines.join('\n')}`,
+  );
+  assert.equal(
+    lines[missingIdx + 1],
+    `cwd: ${home}`,
+    `执行 ls 时应在安装目标目录下:\n${lines.join('\n')}`,
+  );
+});
+
+// --tools swag node：mise ls --missing 把配置里所有没装上的工具都列出来时，
+// 只报告这次点名的 swag 与 node，不报告没被点名的 ripgrep
+test('第 2 层：--tools 时只报告点名的工具', { skip: SKIP_ON_WINDOWS }, () => {
+  const { tmp, repo, home } = setup();
+  const binDir = path.join(tmp, 'bin');
+  writeFakeMise(binDir);
+  const log = path.join(tmp, 'mise.log');
+  const r = installSh(
+    repo,
+    home,
+    [...FAKE_MISE_TOOLS_ONLY_ARGS, '--tools', 'swag node'],
+    fakeMiseEnv(binDir, {
+      log,
+      exit: 1,
+      missing:
+        'swag  2.0.0-rc6 (missing)  cfg  latest\n'
+        + 'node  22.24.0 (missing)  cfg  22\n'
+        + 'ripgrep  14.1.1 (missing)  cfg  latest',
+    }),
+  );
+  assert.equal(r.status, 1, `应以退出码 1 结束:\n${r.stdout}${r.stderr}`);
+  assert.ok(r.stderr.includes('swag 2.0.0-rc6'), `stderr 应包含 swag 2.0.0-rc6: ${r.stderr}`);
+  assert.ok(r.stderr.includes('node 22.24.0'), `stderr 应包含 node 22.24.0: ${r.stderr}`);
+  assert.ok(!r.stderr.includes('ripgrep'), `stderr 不应包含没被点名的 ripgrep: ${r.stderr}`);
+});
+
+// mise install 失败但问不出没装上的工具（ls --missing 没有输出）：给出笼统
+// 提示，其余步骤照常完成，仍以退出码 1 结束
+test('第 2 层：列不出没装上的工具时给出笼统提示', { skip: SKIP_ON_WINDOWS }, () => {
+  const { tmp, repo, home } = setup();
+  const binDir = path.join(tmp, 'bin');
+  writeFakeMise(binDir);
+  const log = path.join(tmp, 'mise.log');
+  const r = installSh(
+    repo,
+    home,
+    FAKE_MISE_TOOLS_ONLY_ARGS,
+    fakeMiseEnv(binDir, { log, exit: 1, missing: '' }),
+  );
+  assert.equal(r.status, 1, `应以退出码 1 结束:\n${r.stdout}${r.stderr}`);
+  assert.ok(
+    r.stderr.includes('没有列出没装上的工具'),
+    `stderr 应包含笼统提示: ${r.stderr}`,
+  );
+  assert.ok(r.stdout.includes('其余步骤已完成'), `stdout 应包含 其余步骤已完成:\n${r.stdout}`);
+});
+
+// --tools node@22：点名带版本号也能对上（按「工具名@开头」匹配），没被点名的
+// ripgrep 不报
+test('第 2 层：点名时带版本号也能对上', { skip: SKIP_ON_WINDOWS }, () => {
+  const { tmp, repo, home } = setup();
+  const binDir = path.join(tmp, 'bin');
+  writeFakeMise(binDir);
+  const log = path.join(tmp, 'mise.log');
+  const r = installSh(
+    repo,
+    home,
+    [...FAKE_MISE_TOOLS_ONLY_ARGS, '--tools', 'node@22'],
+    fakeMiseEnv(binDir, {
+      log,
+      exit: 1,
+      missing:
+        'node  22.24.0 (missing)  cfg  22\n'
+        + 'ripgrep  14.1.1 (missing)  cfg  latest',
+    }),
+  );
+  assert.equal(r.status, 1, `应以退出码 1 结束:\n${r.stdout}${r.stderr}`);
+  assert.ok(r.stderr.includes('node 22.24.0'), `stderr 应包含 node 22.24.0: ${r.stderr}`);
+  assert.ok(!r.stderr.includes('ripgrep'), `stderr 不应包含没被点名的 ripgrep: ${r.stderr}`);
+});
+
+// 同一个工具缺多个版本：不同版本各报一行，完全相同的行只报一次
+test('第 2 层：同一个工具缺两个版本只报一次', { skip: SKIP_ON_WINDOWS }, () => {
+  // 场景 1：node 缺 22.24.0 与 20.0.0 两个版本，其中 22.24.0 出现两次
+  {
+    const { tmp, repo, home } = setup();
+    const binDir = path.join(tmp, 'bin');
+    writeFakeMise(binDir);
+    const log = path.join(tmp, 'mise.log');
+    const r = installSh(
+      repo,
+      home,
+      FAKE_MISE_TOOLS_ONLY_ARGS,
+      fakeMiseEnv(binDir, {
+        log,
+        exit: 1,
+        missing:
+          'node  22.24.0 (missing)  cfg  22\n'
+          + 'node  20.0.0 (missing)  cfg  20\n'
+          + 'node  22.24.0 (missing)  cfg  22',
+      }),
+    );
+    assert.equal(r.status, 1, `应以退出码 1 结束:\n${r.stdout}${r.stderr}`);
+    assert.ok(r.stderr.includes('有 2 个工具没有装上'), `stderr 应报告 2 个工具:\n${r.stderr}`);
+    assert.equal(
+      (r.stderr.match(/^  node 22\.24\.0$/gm) ?? []).length,
+      1,
+      `node 22.24.0 在小结里应只出现一行:\n${r.stderr}`,
+    );
+    assert.equal(
+      (r.stderr.match(/^  node 20\.0\.0$/gm) ?? []).length,
+      1,
+      `node 20.0.0 在小结里应只出现一行:\n${r.stderr}`,
+    );
+  }
+  // 场景 2：两行完全相同 -> 只报一次
+  {
+    const { tmp, repo, home } = setup();
+    const binDir = path.join(tmp, 'bin');
+    writeFakeMise(binDir);
+    const log = path.join(tmp, 'mise.log');
+    const r = installSh(
+      repo,
+      home,
+      FAKE_MISE_TOOLS_ONLY_ARGS,
+      fakeMiseEnv(binDir, {
+        log,
+        exit: 1,
+        missing:
+          'node  22.24.0 (missing)  cfg  22\n'
+          + 'node  22.24.0 (missing)  cfg  22',
+      }),
+    );
+    assert.equal(r.status, 1, `应以退出码 1 结束:\n${r.stdout}${r.stderr}`);
+    assert.ok(r.stderr.includes('有 1 个工具没有装上'), `stderr 应报告 1 个工具:\n${r.stderr}`);
+    assert.equal(
+      (r.stderr.match(/^  node 22\.24\.0$/gm) ?? []).length,
+      1,
+      `完全相同的两行应只报一次:\n${r.stderr}`,
+    );
+  }
+});
+
+// --tools 给的是 npm:@scope/pkg 这种名字里本来就含 @ 的工具时，点名匹配不被
+// 名字里的 @ 搞乱：报告点名的 npm:@scope/pkg，不报告 npm:serve
+test('第 2 层：--tools 点名 npm:@scope/pkg 不被名字里的 @ 搞乱', { skip: SKIP_ON_WINDOWS }, () => {
+  const { tmp, repo, home } = setup();
+  const binDir = path.join(tmp, 'bin');
+  writeFakeMise(binDir);
+  const log = path.join(tmp, 'mise.log');
+  const r = installSh(
+    repo,
+    home,
+    [...FAKE_MISE_TOOLS_ONLY_ARGS, '--tools', 'npm:@scope/pkg'],
+    fakeMiseEnv(binDir, {
+      log,
+      exit: 1,
+      missing:
+        'npm:@scope/pkg  1.2.3 (missing)  cfg  latest\n'
+        + 'npm:serve  14.2.8 (missing)  cfg  latest',
+    }),
+  );
+  assert.equal(r.status, 1, `应以退出码 1 结束:\n${r.stdout}${r.stderr}`);
+  assert.ok(
+    r.stderr.includes('npm:@scope/pkg 1.2.3'),
+    `stderr 应包含 npm:@scope/pkg 1.2.3: ${r.stderr}`,
+  );
+  assert.ok(!r.stderr.includes('npm:serve 14.2.8'), `stderr 不应包含 npm:serve 14.2.8: ${r.stderr}`);
 });
 
 // ---------------------------------------------------------------------------
