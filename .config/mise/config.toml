@@ -16,7 +16,7 @@ pnpm = ['latest', '10']
 codex = "latest"
 # opencode = "latest"
 "npm:@earendil-works/pi-coding-agent" = "latest"
-actionlint = "latest"
+arbitre = "latest"
 air = "latest"
 vercel = "latest"
 # swag 没有 Windows 构建，只在 macOS 和 Linux 安装（os 可选值：linux、macos、windows、unix）
