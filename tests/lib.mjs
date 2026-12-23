@@ -133,18 +133,24 @@ const PTY_KILL_GRACE_MS = 5_000;
 //   - 两个平台的 script 命令行不同：
 //       Linux（util-linux）：script -qec "<命令>" /dev/null
 //         -c 后面跟命令字符串，-e 让 script 以子命令的退出码退出；
-//       macOS（BSD）：script -q /dev/null bash -c "<命令>"
+//       macOS（BSD）：exec script -q /dev/null bash -c "<命令>" < <(cat)
 //         没有 -c，命令作为参数跟在记录文件后面；不需要 -e，子命令的
 //         退出码原样传出（exit 3 得到 3，被 SIGTERM 终止得到 15）。
+//         外面必须再包一层 bash：macOS 的 script 会对 stdin 调
+//         tcgetattr/ioctl，stdin 是 socket 时直接以「tcgetattr/ioctl:
+//         Operation not supported on socket」退出，而 Node 的 spawn 给
+//         子进程的 stdio 就是 socket；命名管道（FIFO）也不行，能接受的
+//         是匿名管道、/dev/null 和普通文件。所以用 <(cat) 造一条匿名
+//         管道，由 cat 把输入转接进去；exec 让 script 成为直接子进程，
+//         退出码、exit 事件和超时信号都不走样。
 //   - 超时保护不依赖 GNU coreutils 的 timeout（macOS 没有这个命令）：
 //     到时向 script 发 SIGTERM，宽限期后升级为 SIGKILL。超时的调用以
 //     status 为 null 决议，调用方对 status 的断言自然不成立。
 export function runInPty(command, { cwd, env, input } = {}) {
-  const args = process.platform === 'darwin'
-    ? ['-q', '/dev/null', 'bash', '-c', command]
-    : ['-qec', command, '/dev/null'];
+  const child = process.platform === 'darwin'
+    ? spawn('bash', ['-c', 'exec script -q /dev/null bash -c "$1" < <(cat)', 'dev-config-pty', command], { cwd, env })
+    : spawn('script', ['-qec', command, '/dev/null'], { cwd, env });
   return new Promise((resolve, reject) => {
-    const child = spawn('script', args, { cwd, env });
     let stdout = '';
     let stderr = '';
     let timedOut = false;
