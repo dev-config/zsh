@@ -19,8 +19,6 @@ codex = "latest"
 arbitre = "latest"
 air = "latest"
 vercel = "latest"
-# swag 没有 Windows 构建，只在 macOS 和 Linux 安装（os 可选值：linux、macos、windows、unix）
-swag = { version = "latest", os = ["linux", "macos"] }
 qdns = "latest"
 ffmpeg = "latest"
 fastfetch = "latest"
