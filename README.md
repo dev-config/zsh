@@ -239,7 +239,9 @@ macOS / Linux 建软链；Windows 建 NTFS 目录 junction（不需要管理员�
 - Windows：通过 SSH 登录的会话里，交互式配置不会自动加载；需要时在 `local.ps1` 里手动点号加载 `profile.interactive.ps1`。
 - Windows：非交互的 `pwsh` 调用（`-Command`、VS Code 任务、CI）仍会加载入口 `profile.ps1`，但不加载交互式配置（`profile.interactive.ps1`），所以 PATH 上没有 mise 管理的工具；需要时用 `mise exec -- <命令>`，或把 mise 的 shims 目录加进用户 PATH。
 - Windows Terminal 的配色片段只作用于各 PowerShell 配置文件，不改变默认配置文件。
+- macOS 一端按 Apple Silicon（arm64）维护，CI 也只在 arm64 上验证。Intel Mac 不在支持范围内：Homebrew 已不再支持 Intel 版 macOS，atuin 也没有 x64 构建。
 - mise 的 `use_versions_host` 这类会触发 GitHub 匿名限流的设置没有放进模板；需要时写在不入库的 `.config/mise/config.local.toml` 里。
+- mise 默认拒绝安装周下载量低于 1000 的 npm 包（供应链保护），并且会中止整个工具安装。个人要用、但不适合放进模板的工具，写在不入库的 `.config/mise/config.local.toml` 里；被拒的包需要显式批准，例如 `"npm:某工具" = { version = "latest", allow_low_downloads = true }`，批准前先核实包名和发布者。
 - 极简的 Linux 镜像里，mise 安装的 node 26+ 需要 `libatomic1`。
 - LinearMouse 的真实配置不入库，仓库里只有脱敏示例；从旧版本迁移时需要自己把 `linearmouse.json` 从备份拷回来。
 
