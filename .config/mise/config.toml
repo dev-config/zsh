@@ -51,7 +51,6 @@ gh = "latest"
 "npm:@qoder-ai/qodercli" = "latest"
 # "npm:@qodercn-ai/qoderclicn" = "latest"
 # "npm:@moonshot-ai/kimi-code" = "latest"
-"npm:@konbakuyomu/smart-search" = "latest"
 "npm:@larksuite/cli" = "latest"
 "npm:@playwright/cli" = "latest"
 
