@@ -8,19 +8,28 @@
 #   是因为它与维护者的机器同为 macOS 15、同为 arm64。arm64 runner 容量紧张
 #   时，macOS 的任务可能长时间排不上而被平台取消，那不代表测试失败。
 #
-# 任务 1 static-and-link: 第 1 层静态检查 + 第 2 层隔离链接测试。
-#   ubuntu 需要补装 zsh（macOS 自带）；macOS 需要补装 shellcheck（ubuntu 预装）；
-#   Windows 的 pwsh 与 PSScriptAnalyzer 预装。Windows runner 上没有 zsh，zsh
-#   侧的静态测试会整体跳过（zsh 一侧由 ubuntu 与 macOS 的任务覆盖），无需补装。
+# macOS 任务合并：static-and-link 与 install 原本在 macOS 上各排一个任务，
+#   两个任务定义完全相同（同样的 runs-on），排不排得上只取决于当时的容量。
+#   实测排队约 15 分钟仍没分到 runner 的任务会被平台取消；四次运行里，macOS
+#   的 arm64 任务一共排队 7 次，6 次被容量取消，只排上 1 次。一次运行排两个
+#   macOS 任务，只要有一个排不上，整次运行就是红的，而且第 1、2 层测试从来
+#   没有在 macOS 的 CI 上跑过。所以合并成一个 all-tiers (macos-15)：一次运行
+#   只排一个 macOS 任务，抢到 runner 就把三层都跑完；仍可能被取消，那不代表
+#   测试失败。
 #   macOS runner 没有 PowerShell，PowerShell 相关检查自动跳过，属正常情况；
 #   tests/link-ps.test.mjs、tests/install-ps.test.mjs 与 tests/steps-ps.test.mjs
 #   （install.ps1 的 $PROFILE 接入、本机文件生成与各步骤函数单元测试）在
-#   没有 pwsh 的 runner（macOS）上也自动跳过。
+#   没有 pwsh 的 runner 上也自动跳过。
+#
+# 任务 1 static-and-link: 第 1 层静态检查 + 第 2 层隔离链接测试。
+#   ubuntu 需要补装 zsh（shellcheck 预装）；Windows 的 pwsh 与
+#   PSScriptAnalyzer 预装。Windows runner 上没有 zsh，zsh 侧的静态测试会
+#   整体跳过（zsh 一侧由 ubuntu 与 macOS 的 all-tiers 任务覆盖），无需补装。
 #
 # 任务 2 install: 第 3 层真实安装冒烟。
-#   ubuntu / macOS 跑 tests/install-scenario.sh，安装目标是一个临时 HOME，
+#   ubuntu 跑 tests/install-scenario.sh，安装目标是一个临时 HOME，
 #   不会改动 runner 的真实 $HOME；需要联网（下载 mise / CLI 工具 / zinit
-#   插件），超时 40 分钟。
+#   插件）。
 #   Windows 跑 tests/install-scenario.ps1 -Full——全量模式会不带 -Home 地
 #   运行 install.ps1，改动当前用户真实的配置（$PROFILE、执行策略、PSFzf
 #   模块、字体和注册表），只适合一次性的 CI 虚拟机；runner 没有 winget 和
@@ -60,22 +69,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
 
-      # 脚本是 bash 语法，三个系统统一用 bash 执行（Windows runner 预装 Git Bash）
-      - name: 安装前置工具（ubuntu 补 zsh；macOS 补 shellcheck）
-        if: runner.os != 'Windows'
+      # 脚本是 bash 语法，Windows runner 预装 Git Bash
+      - name: 安装前置工具（ubuntu 补 zsh）
+        if: runner.os == 'Linux'
         shell: bash
-        run: |
-          if [ "$RUNNER_OS" = "Linux" ]; then
-            sudo apt-get update && sudo apt-get install -y zsh
-          elif [ "$RUNNER_OS" = "macOS" ]; then
-            command -v shellcheck >/dev/null 2>&1 || brew install shellcheck
-          fi
+        run: sudo apt-get update && sudo apt-get install -y zsh
 
       - name: 运行第 1、2 层测试
         run: node --test tests/static.test.mjs tests/link.test.mjs tests/link-ps.test.mjs tests/install-ps.test.mjs tests/steps-ps.test.mjs tests/profile-init.test.mjs
@@ -86,15 +90,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
 
-      # ubuntu / macOS：临时 HOME，不改动 runner 的真实 $HOME
+      # ubuntu：临时 HOME，不改动 runner 的真实 $HOME
       - name: 真实安装并冒烟断言（临时 HOME）
-        if: runner.os != 'Windows'
+        if: runner.os == 'Linux'
         run: bash tests/install-scenario.sh
 
       # Windows：全量模式——改动的是一次性虚拟机的用户配置（$PROFILE、执行
@@ -102,6 +106,28 @@ jobs:
       - name: 真实安装并冒烟断言（全量模式，一次性虚拟机）
         if: runner.os == 'Windows'
         run: pwsh -NoProfile -File tests/install-scenario.ps1 -Full
+
+  # macOS：三层测试合在一个任务里（原因见文件头注释「macOS 任务合并」）。
+  # 抢到一个 arm64 runner 就跑完第 1、2、3 层。
+  macos:
+    name: all-tiers (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      # macOS 自带 zsh 与 Node，只缺 shellcheck
+      - name: 安装前置工具（macOS 补 shellcheck）
+        shell: bash
+        run: command -v shellcheck >/dev/null 2>&1 || brew install shellcheck
+
+      - name: 运行第 1、2 层测试
+        run: node --test tests/static.test.mjs tests/link.test.mjs tests/link-ps.test.mjs tests/install-ps.test.mjs tests/steps-ps.test.mjs tests/profile-init.test.mjs
+
+      # 第 3 层：真实安装，目标是临时 HOME，不改动 runner 的真实 $HOME；
+      # 需要联网（下载 mise / CLI 工具 / zinit 插件）
+      - name: 真实安装并冒烟断言（临时 HOME）
+        run: bash tests/install-scenario.sh
 
   # 不带 -Tools 的默认安装路径（全量工具集）：见文件头注释「任务 3」。
   # 装 .config/mise/config.toml 里的全部工具，耗时长，单独成任务

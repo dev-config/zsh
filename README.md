@@ -259,4 +259,4 @@ mise run test           # 第 1、2 层
 mise run test:install   # 再加第 3 层，需要联网，较慢
 ```
 
-CI（`.github/workflows/ci.yml`）在 ubuntu、macOS、Windows 三个系统的 runner 上运行两个任务：`static-and-link` 跑第 1、2 层（`node --test`）；`install` 跑第 3 层——ubuntu / macOS 在临时 HOME 里运行 `tests/install-scenario.sh`，Windows 以全量模式运行 `tests/install-scenario.ps1 -Full`（只用于一次性的 CI 虚拟机）。
+CI（`.github/workflows/ci.yml`）在 ubuntu、macOS、Windows 三个系统的 runner 上运行。`static-and-link` 跑第 1、2 层（`node --test`），`install` 跑第 3 层，这两个任务只在 ubuntu 和 Windows 上运行；macOS 把三层合在一个任务 `all-tiers` 里——arm64 runner 容量紧张，实测排队约 15 分钟仍没分到 runner 的任务会被平台取消，一次运行只排一个 macOS 任务，抢到 runner 就能跑完三层。macOS 的任务被取消不代表测试失败。第 3 层在 ubuntu / macOS 上是临时 HOME 里的 `tests/install-scenario.sh`，在 Windows 上是全量模式的 `tests/install-scenario.ps1 -Full`（只用于一次性的 CI 虚拟机）。
