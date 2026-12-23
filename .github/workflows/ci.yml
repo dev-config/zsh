@@ -49,6 +49,9 @@
 #
 # ubuntu / macOS 的 runner 镜像预装 Node 24，Windows 预装 Node 与 PowerShell 7，
 # 无需 actions/setup-node。
+# actions/checkout 固定到完整的 commit SHA，行尾注释是对应的版本标签（arbitre
+#   的 unpinned-uses 规则要求这样，也防止标签被篡改）。升级时运行 arbitre update，
+#   或手动把 SHA 换成新版本标签指向的 commit。
 # ==============================================================================
 name: CI
 
@@ -77,7 +80,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # 脚本是 bash 语法，Windows runner 预装 Git Bash
       - name: 安装前置工具（ubuntu 补 zsh）
@@ -98,7 +101,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # ubuntu：临时 HOME，不改动 runner 的真实 $HOME
       - name: 真实安装并冒烟断言（临时 HOME）
@@ -118,7 +121,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # macOS 自带 zsh 与 Node，只缺 shellcheck
       - name: 安装前置工具（macOS 补 shellcheck）
@@ -143,7 +146,7 @@ jobs:
     runs-on: macos-15-intel
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: 安装前置工具（工具缓存里的 Node 24、shellcheck 预编译包）
         shell: bash
@@ -178,7 +181,7 @@ jobs:
     env:
       DEV_CONFIG_TEST_TOOLS: all
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: 真实安装全部 mise 工具并冒烟断言（全量模式，一次性虚拟机）
         run: pwsh -NoProfile -File tests/install-scenario.ps1 -Full
