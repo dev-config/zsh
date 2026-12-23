@@ -12,8 +12,8 @@
 // pwsh，不需要伪终端）；第 4 条用文本断言钉住 -PredictionSource 位于
 // try 块之内。
 //
-// 用 Node 内置的 node:test 运行；第 2 条需要 pwsh 与伪终端（util-linux 的
-// script），工具缺失时对应测试整体跳过；替身全是 bash 脚本（依赖可执行
+// 用 Node 内置的 node:test 运行；第 2 条需要 pwsh 与伪终端（lib.mjs 的
+// runInPty），工具缺失时对应测试整体跳过；替身全是 bash 脚本（依赖可执行
 // 权限位），Windows 上跳过。第 3、4 条只需要 pwsh（第 4 条不需要）。
 // ==============================================================================
 
@@ -27,6 +27,7 @@ import {
   hermeticEnv,
   pwshEnv,
   run,
+  runInPty,
   hasCommand,
 } from './lib.mjs';
 
@@ -77,7 +78,7 @@ test('第 1 层：交互式配置的工具初始化顺序（hook-env → starshi
 //    点号加载 profile.interactive.ps1 后，日志必须依次是 hook-env →
 //    psfzf-import → psfzf-option → starship-init → activate，提示符链条必须
 //    是 MISE<STARSHIP_PROMPT>，且 stderr 为空。替身全是 bash 脚本（依赖
-//    可执行权限位），Windows 上跑不了；伪终端需要 util-linux 的 script。
+//    可执行权限位），Windows 上跑不了；伪终端需要 script。
 //    ▸ 说明: 探测脚本先定义一个 greet_user 替身——它由 profile.ps1 装载的
 //      函数模块定义，这里绕过 profile.ps1 直接点号加载交互式配置，没有
 //      那一步，替身避免「命令不存在」的错误污染 stderr。
@@ -90,7 +91,7 @@ test('第 1 层：交互式配置的工具初始化顺序（hook-env → starshi
 // PowerShell 单引号字符串的转义：把 ' 翻倍
 const psQuote = (s) => s.replaceAll("'", "''");
 
-test('第 1 层：工具不在 PATH 上时交互式配置也能完整初始化', (t) => {
+test('第 1 层：工具不在 PATH 上时交互式配置也能完整初始化', async (t) => {
   if (!hasCommand('pwsh')) {
     t.skip('未安装 pwsh，跳过');
     return;
@@ -208,14 +209,10 @@ test('第 1 层：工具不在 PATH 上时交互式配置也能完整初始化',
   ].join('\n'));
 
   // 伪终端里运行 pwsh，stderr 用 2> 收进文件（伪终端会把 stderr 合并进终端
-  // 输出，run() 的 stderr 在这个形态下是空转）；写法与 static.test.mjs 里
+  // 输出，返回值里的 stderr 在这个形态下是空转）；写法与 static.test.mjs 里
   // 的伪终端用例（8.8b / 8.9）一致
   const errFile = path.join(tmp, 'probe-stderr.txt');
-  const r = run(
-    'bash',
-    ['-c', 'timeout 60 script -qec "$1" /dev/null </dev/null', '-', `pwsh -NoProfile -File '${probe}' 2> '${errFile}'`],
-    { cwd: tmp, env },
-  );
+  const r = await runInPty(`pwsh -NoProfile -File '${probe}' 2> '${errFile}'`, { cwd: tmp, env });
   assert.equal(r.status, 0, `伪终端里运行 pwsh 失败:\n${r.stdout}${r.stderr}`);
   const errContent = readFileSync(errFile, 'utf8');
   assert.equal(errContent, '', `pwsh 的 stderr 文件应为空（stderr 用 2> 收进文件）:\n${errContent}`);

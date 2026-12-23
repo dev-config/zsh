@@ -45,6 +45,7 @@ import {
   installEnv,
   ps1Env,
   run,
+  runInPty,
   listFiles,
   hasCommand,
   isWindows,
@@ -52,7 +53,8 @@ import {
 
 // 没有 pwsh 时整组跳过
 const SKIP_NO_PWSH = hasCommand('pwsh') ? false : '未安装 pwsh，跳过';
-// 伪终端需要 util-linux 的 script；没有时交互提问那条测试跳过
+// 伪终端需要 script（Linux 的 util-linux 版、macOS 自带的都行）；没有时
+// 交互提问那条测试跳过
 const SKIP_NO_SCRIPT = hasCommand('script') ? false : '未安装 script，无法分配伪终端，跳过';
 const SKIP_PTY = SKIP_NO_PWSH || SKIP_NO_SCRIPT || false;
 // 造测试用 zip 需要 python3（zipfile 模块）
@@ -515,16 +517,17 @@ test('第 2 层：已存在的本机文件被保留', { skip: SKIP_NO_PWSH }, ()
 
 // 18. 交互提问（伪终端）：没有环境变量、没有 .gitconfig、不带 -Yes 时，
 //     从伪终端依次读入姓名与邮箱
-test('第 2 层：交互式提问取得 git 身份', { skip: SKIP_PTY }, () => {
+test('第 2 层：交互式提问取得 git 身份', { skip: SKIP_PTY }, async () => {
   const { tmp, repo, home } = setup();
   const cmd = `pwsh -NoProfile -File '${path.join(repo, 'install.ps1')}' -Home '${home}' ${ARGS.join(' ')}`;
-  const r = run(
-    'bash',
-    ['-c', 'printf \'name2\\naddr.example.invalid\\n\' | timeout 60 script -qec "$1" /dev/null', '-', cmd],
+  const r = await runInPty(cmd, {
     // 直接运行 install.ps1（带 -Home）：用 installEnv（Windows 上不把
     // USERPROFILE 指到 home）；非 Windows 上两者恒等
-    { cwd: tmp, env: installEnv(home, { TERM: 'xterm-256color' }) },
-  );
+    cwd: tmp,
+    env: installEnv(home, { TERM: 'xterm-256color' }),
+    // 依次回答姓名与邮箱
+    input: 'name2\naddr.example.invalid\n',
+  });
   assert.equal(r.status, 0, `伪终端安装失败:\n${r.stdout}${r.stderr}`);
   assertIdentity(
     readFileSync(path.join(home, '.config', 'git', 'identity.conf'), 'utf8'),

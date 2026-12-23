@@ -19,6 +19,7 @@ import {
   hermeticEnv,
   pwshEnv,
   run,
+  runInPty,
   readManifest,
   readAliases,
   listFiles,
@@ -655,8 +656,8 @@ test('第 1 层：profile.ps1 只在非 Windows 上设置 XDG 目录变量', () 
 //       8.8  脚本式 pwsh 调用（-Command，stdin/stdout 都是管道）→ 不走交互式配置；
 //       8.8b stdin 或 stdout 一端重定向（伪终端 + 重定向，需要 script）→ 不走；
 //       8.9  纯伪终端（需要 script）→ 走。
-//     伪终端用 util-linux 的 script 实现；没有 script 时 8.8 仍然可跑，
-//     8.8b 与 8.9 整体跳过。
+//     伪终端由 lib.mjs 的 runInPty 提供（Linux 与 macOS 的 script 命令行
+//     不同）；没有 script 时 8.8 仍然可跑，8.8b 与 8.9 整体跳过。
 // ---------------------------------------------------------------------------
 
 // 探测脚本：点号加载 profile.ps1 后输出一行 GATE_RESULT <json>，报告
@@ -732,7 +733,7 @@ test('第 1 层：脚本式 pwsh 调用不加载交互式配置', (t) => {
   assertScriptStyle('(b) pwsh -Command（VS Code 任务）', rb, rb.stdout, parseGateResult(rb.stdout));
 });
 
-test('第 1 层：stdin 或 stdout 一端重定向时不加载交互式配置', (t) => {
+test('第 1 层：stdin 或 stdout 一端重定向时不加载交互式配置', async (t) => {
   if (!hasCommand('pwsh')) {
     t.skip('未安装 pwsh，跳过');
     return;
@@ -746,15 +747,11 @@ test('第 1 层：stdin 或 stdout 一端重定向时不加载交互式配置', 
   const probe = writeProbeScript(tmp);
   const env = pwshEnv({ ...hermeticEnv(tmp), DEV_CONFIG_SRC: SRC, TERM: 'xterm-256color' });
 
-  // script 自己的 stdin 接 /dev/null，不会因为父进程的管道不关闭而挂住；
-  // timeout 60 提供超时保护。伪终端形态下 pwsh 的 stderr 会被终端合并进
-  // 输出，run() 看到的 stderr 形同空转，所以 pwsh 的 stderr 统一用 2>
-  // 重定向到临时目录下的文件，事后断言文件为空。
-  const ptyRun = (pwshCommand) =>
-    run('bash', ['-c', 'timeout 60 script -qec "$1" /dev/null </dev/null', '-', pwshCommand], {
-      cwd: tmp,
-      env,
-    });
+  // runInPty 是异步的：命令结束后 script 随之退出，不会因为等输入而挂住；
+  // 超时保护也在 runInPty 里（60 秒，到时 status 为 null）。伪终端形态下
+  // pwsh 的 stderr 会被终端合并进输出，返回值里的 stderr 形同空转，所以
+  // pwsh 的 stderr 统一用 2> 重定向到临时目录下的文件，事后断言文件为空。
+  const ptyRun = (pwshCommand) => runInPty(pwshCommand, { cwd: tmp, env });
 
   // 断言一次「伪终端 + 一端重定向」调用的全部验收条件：退出码 0、
   // pwsh 的 stderr 文件为空、PSReadLine 未被加载、MaximumHistoryCount
@@ -780,7 +777,7 @@ test('第 1 层：stdin 或 stdout 一端重定向时不加载交互式配置', 
   // (c) stdout 重定向到文件、stdin 是伪终端；结果从输出文件里读
   const outFileC = path.join(tmp, 'gate-c-stdout.txt');
   const errFileC = path.join(tmp, 'gate-c-stderr.txt');
-  const rc = ptyRun(`pwsh -NoProfile -File '${probe}' > '${outFileC}' 2> '${errFileC}'`);
+  const rc = await ptyRun(`pwsh -NoProfile -File '${probe}' > '${outFileC}' 2> '${errFileC}'`);
   const fileOut = readFileSync(outFileC, 'utf8');
   assertRedirectStyle(
     '(c) stdout 重定向到文件、stdin 是伪终端',
@@ -792,7 +789,7 @@ test('第 1 层：stdin 或 stdout 一端重定向时不加载交互式配置', 
 
   // (d) stdin 重定向为 /dev/null、stdout 是伪终端；结果从 run 的 stdout 里取
   const errFileD = path.join(tmp, 'gate-d-stderr.txt');
-  const rd = ptyRun(`pwsh -NoProfile -File '${probe}' < /dev/null 2> '${errFileD}'`);
+  const rd = await ptyRun(`pwsh -NoProfile -File '${probe}' < /dev/null 2> '${errFileD}'`);
   assertRedirectStyle(
     '(d) stdin 重定向为 /dev/null、stdout 是伪终端',
     rd,
@@ -802,7 +799,7 @@ test('第 1 层：stdin 或 stdout 一端重定向时不加载交互式配置', 
   );
 });
 
-test('第 1 层：伪终端里的 pwsh 会加载交互式配置', (t) => {
+test('第 1 层：伪终端里的 pwsh 会加载交互式配置', async (t) => {
   if (!hasCommand('pwsh')) {
     t.skip('未安装 pwsh，跳过');
     return;
@@ -815,13 +812,9 @@ test('第 1 层：伪终端里的 pwsh 会加载交互式配置', (t) => {
   const probe = writeProbeScript(tmp);
   const env = pwshEnv({ ...hermeticEnv(tmp), DEV_CONFIG_SRC: SRC, TERM: 'xterm-256color' });
   // stderr 用 2> 收集进临时目录下的文件：伪终端会把 stderr 合并进终端输出，
-  // run() 的 stderr 在这个形态下是空转，只能靠文件断言 pwsh 没有错误输出
+  // 返回值里的 stderr 在这个形态下是空转，只能靠文件断言 pwsh 没有错误输出
   const errFile = path.join(tmp, 'gate-pty-stderr.txt');
-  const r = run(
-    'bash',
-    ['-c', 'timeout 60 script -qec "$1" /dev/null </dev/null', '-', `pwsh -NoProfile -File '${probe}' 2> '${errFile}'`],
-    { cwd: tmp, env },
-  );
+  const r = await runInPty(`pwsh -NoProfile -File '${probe}' 2> '${errFile}'`, { cwd: tmp, env });
   assert.equal(r.status, 0, `伪终端里运行 pwsh 失败:\n${r.stdout}${r.stderr}`);
   const errContent = readFileSync(errFile, 'utf8');
   assert.equal(errContent, '', `伪终端里 pwsh 的 stderr 文件应为空:\n${errContent}`);

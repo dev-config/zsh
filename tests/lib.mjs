@@ -9,7 +9,7 @@
 //     install.ps1 同样只在仓库副本和临时目录上运行。
 // ==============================================================================
 
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   cpSync,
   mkdirSync,
@@ -108,6 +108,76 @@ export function hermeticEnv(home) {
 export function run(cmd, args, { cwd, env } = {}) {
   const res = spawnSync(cmd, args, { cwd, env, encoding: 'utf8' });
   return { status: res.status, stdout: res.stdout ?? '', stderr: res.stderr ?? '' };
+}
+
+// 伪终端里运行命令的超时保护（毫秒），以及超时后从 SIGTERM 升级到 SIGKILL
+// 的宽限（毫秒）
+const PTY_TIMEOUT_MS = 60_000;
+const PTY_KILL_GRACE_MS = 5_000;
+
+// 在伪终端里运行一条 shell 命令。返回 Promise，决议值与 run 的返回值相同
+// （{ status, stdout, stderr }），调用方要 await。用于验证「交互式」条件下
+// 的行为：命令的 stdin、stdout 都是终端。
+//   - 为什么是异步的：macOS 上给了输入之后不能立刻关闭 stdin（见下），同步
+//     接口只能「写完即关」。
+//   - input：送进伪终端的输入（例如回答交互提问的几行）；不传则不写。
+//   - stdin 什么时候关闭，两个平台的 script 行为相反（2026-12-23 实测）：
+//       Linux（util-linux）：写完就关。命令结束后它还要等 stdin 读到 EOF
+//         才退出（stdin 一直开着就等到超时）；EOF 紧跟在数据后面没问题。
+//       macOS（BSD）：不关，EOF 从不送进伪终端。命令结束时它就退出，不
+//         等 stdin；但 stdin 的数据与 EOF 接连到达时，它把 EOF 字符排到
+//         数据前面送进伪终端——先写入两行再 EOF，命令的第一次读得到
+//         EOF、各行整体后移一行。
+//   - 命令里要单独检查 stderr 时用 2> 重定向到文件：伪终端会把 stderr
+//     合并进终端输出，决议值里的 stderr 形同空转。
+//   - 两个平台的 script 命令行不同：
+//       Linux（util-linux）：script -qec "<命令>" /dev/null
+//         -c 后面跟命令字符串，-e 让 script 以子命令的退出码退出；
+//       macOS（BSD）：script -q /dev/null bash -c "<命令>"
+//         没有 -c，命令作为参数跟在记录文件后面；不需要 -e，子命令的
+//         退出码原样传出（exit 3 得到 3，被 SIGTERM 终止得到 15）。
+//   - 超时保护不依赖 GNU coreutils 的 timeout（macOS 没有这个命令）：
+//     到时向 script 发 SIGTERM，宽限期后升级为 SIGKILL。超时的调用以
+//     status 为 null 决议，调用方对 status 的断言自然不成立。
+export function runInPty(command, { cwd, env, input } = {}) {
+  const args = process.platform === 'darwin'
+    ? ['-q', '/dev/null', 'bash', '-c', command]
+    : ['-qec', command, '/dev/null'];
+  return new Promise((resolve, reject) => {
+    const child = spawn('script', args, { cwd, env });
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let killTimer;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGTERM');
+      killTimer = setTimeout(() => child.kill('SIGKILL'), PTY_KILL_GRACE_MS);
+    }, PTY_TIMEOUT_MS);
+    const settle = (fn) => {
+      clearTimeout(timer);
+      clearTimeout(killTimer);
+      fn();
+    };
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    // 命令先退出、script 还没读完 stdin 时继续写会遇到 EPIPE，可以忽略
+    child.stdin.on('error', () => {});
+    child.on('error', (error) => settle(() => reject(error)));
+    // 命令结束后 script 随之退出，这时再关闭 stdin 已经没有影响；不关的话
+    // close 事件可能一直等下去
+    child.on('exit', () => { child.stdin.destroy(); });
+    child.on('close', (code) => settle(() => resolve({ status: timedOut ? null : code, stdout, stderr })));
+    if (process.platform === 'darwin') {
+      if (input !== undefined) {
+        child.stdin.write(input);
+      }
+    } else {
+      child.stdin.end(input ?? '');
+    }
+  });
 }
 
 // 用 bash 运行仓库副本里的 install.sh：
