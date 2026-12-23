@@ -1,11 +1,12 @@
 # ==============================================================================
 # CI —— 三层测试
 #
-# macOS 的 runner 标签用 macos-26-intel 而不是 macos-latest：macos-latest 目前
-#   是 macOS 26 arm64，GitHub 的 arm64 runner 容量紧张，任务长时间排不上会被
-#   平台直接取消（"The job was not acquired by Runner of type hosted even after
-#   multiple attempts"，注解里明确提到 arm64 容量约束）；先改用同版本的 Intel
-#   镜像，容量恢复后再换回 macos-latest。
+# macOS 的 runner 标签用 macos-15 而不是 macos-latest：项目目标是 Apple
+#   Silicon 的 macOS，Intel 的 macOS runner 不适合它——Homebrew 已不再支持
+#   Intel 版 macOS（brew install shellcheck 只能源码编译，导致任务超时），
+#   atuin 也没有 x64 构建。选 macos-15 而不是 macos-latest（macOS 26 arm64），
+#   是因为它与维护者的机器同为 macOS 15、同为 arm64。arm64 runner 容量紧张
+#   时，macOS 的任务可能长时间排不上而被平台取消，那不代表测试失败。
 #
 # 任务 1 static-and-link: 第 1 层静态检查 + 第 2 层隔离链接测试。
 #   ubuntu 需要补装 zsh（macOS 自带）；macOS 需要补装 shellcheck（ubuntu 预装）；
@@ -59,7 +60,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-26-intel, windows-latest]
+        os: [ubuntu-latest, macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -85,7 +86,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-26-intel, windows-latest]
+        os: [ubuntu-latest, macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
