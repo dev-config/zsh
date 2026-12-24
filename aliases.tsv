@@ -1,0 +1,78 @@
+# 别名表：名称<TAB>命令<TAB>适用 shell（zsh 或 pwsh，省略表示两者都用）
+# zsh 和 PowerShell 启动时都读这个文件，所以别名只需要在这里写一份。
+# 命令里不能有 Tab 和换行；需要更复杂逻辑的请写进 shell 函数或 bin/ 下的脚本。
+
+# --- 用现代命令替代系统命令 ---
+# ls 只给 zsh：pwsh 里 ls 是 Get-ChildItem 的内置别名，很多脚本靠它取对象
+ls	lsd --icon always	zsh
+ll	lsd -l --icon always
+la	lsd -a --icon always
+lla	lsd -la --icon always
+lt	lsd --tree --icon always
+grep	rg
+
+# --- 目录导航 ---
+..	cd ..
+...	cd ../..
+....	cd ../../..
+.....	cd ../../../..
+c	clear
+
+# --- 前端包管理器（首字母 n = npm，p = pnpm，y = yarn）---
+# 下面这些名称与 pwsh 的内置别名冲突（Get-Content、Get-Command、Get-ItemProperty、New-Item 等），
+# 覆盖它们会让 PowerShell 脚本静默出错，所以只给 zsh；pwsh 用紧跟其后的替代名
+# pnpm
+pi	pnpm install
+pid	pnpm install --save-dev
+pr	pnpm run
+prd	pnpm run dev
+prb	pnpm run build
+pt	pnpm test
+pa	pnpm add
+pad	pnpm add -D
+# yarn
+yi	yarn install
+yid	yarn install --dev
+yr	yarn run
+yrd	yarn run dev
+yrb	yarn run build
+yt	yarn test
+ya	yarn add
+yad	yarn add -D
+# npm
+ni	npm install	zsh
+npi	npm install	pwsh
+nid	npm install --save-dev
+nr	npm run
+nrd	npm run dev
+nrb	npm run build
+nt	npm test
+
+# --- Git ---
+gs	git status
+ga	git add
+gaa	git add .
+gc	git commit	zsh
+gct	git commit	pwsh
+gcm	git commit -m	zsh
+gcmt	git commit -m	pwsh
+gca	git commit --amend
+gp	git push	zsh
+gpush	git push	pwsh
+gpl	git pull
+gco	git checkout
+gb	git branch
+lg	lazygit
+
+# --- Docker 与容器 ---
+dps	docker ps
+dpsa	docker ps -a
+di	docker images
+dcu	docker-compose up -d
+dcd	docker-compose down
+dex	docker exec -it
+
+# --- 代理（函数在 proxy.zsh 里定义）---
+setproxy	proxy_on
+unsetproxy	proxy_off
+proxy	proxy_status

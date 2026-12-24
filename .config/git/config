@@ -1,0 +1,16 @@
+# 全局 git 配置（macOS / Linux / Windows 通用）。
+# git 会自动读取 ~/.config/git/config，无需额外设置。
+# os.conf 与 identity.conf 由 install.sh 生成（不入库）；
+# local.conf 是使用者自己的扩展配置（不入库）。
+# 三者都在下面的 include 列表里，git 会自动忽略不存在的 include 文件。
+
+[include]
+    path = ~/.config/git/os.conf
+    path = ~/.config/git/identity.conf
+    path = ~/.config/git/local.conf
+
+[core]
+    excludesfile = ~/.config/git/ignore
+
+[init]
+    defaultBranch = main

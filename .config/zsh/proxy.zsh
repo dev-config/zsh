@@ -2,10 +2,13 @@
 # ===================================================================
 # 🌐 网络代理切换函数
 # ===================================================================
+# 代理软件和端口因机器而异。需要覆盖默认值时，把 PROXY_HTTP /
+# PROXY_SOCKS / NO_PROXY 写在 local.zsh 里 (本机专属配置)，
+# 示例见 local.zsh.example。
 
 proxy_on() {
-  export https_proxy=http://127.0.0.1:6152 http_proxy=http://127.0.0.1:6152 all_proxy=socks5://127.0.0.1:6153
-  export no_proxy="localhost,127.0.0.1,::1,.local"
+  export https_proxy="${PROXY_HTTP:-http://127.0.0.1:6152}" http_proxy="${PROXY_HTTP:-http://127.0.0.1:6152}" all_proxy="${PROXY_SOCKS:-socks5://127.0.0.1:6153}"
+  export no_proxy="${NO_PROXY:-localhost,127.0.0.1,::1,.local}"
   # 同时设置大写和小写变量以获得最佳兼容性
   export HTTPS_PROXY="$https_proxy" HTTP_PROXY="$http_proxy" ALL_PROXY="$all_proxy" NO_PROXY="$no_proxy"
   echo "✅ 代理已开启"

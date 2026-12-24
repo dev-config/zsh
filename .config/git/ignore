@@ -1,0 +1,25 @@
+# 全局忽略规则（对应 .config/git/config 的 core.excludesfile）。
+
+# Node.js
+node_modules/
+dist/
+*.log
+
+# macOS
+.DS_Store
+
+# IDEs
+.idea/
+# .vscode/
+
+# Misc
+*.tmp
+
+# 本地配置
+.env.local
+.env.*.local
+mise.local.toml
+
+# AI 助手的本机专属指令
+AGENTS.local.md
+*.local.md

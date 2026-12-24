@@ -1,0 +1,241 @@
+#!/usr/bin/env zsh
+# ==============================================================================
+# update-zsh-completions
+#
+# 重新生成 zsh 补全脚本，输出到
+#   ${ZSH_COMPLETIONS_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/zsh/completions}
+#
+# 跨平台说明（macOS / Linux）:
+#   - 不写死 aarch64-apple-darwin / /opt/homebrew 等机器特定路径。
+#     工具位置优先用 `mise which <工具>`（其标准错误有噪音，丢弃），失败再退回
+#     `command -v <工具>`；都找不到就跳过该工具并提示「未安装」。
+#   - 每个工具独立处理，单个失败不影响其它工具。
+#   - 结束时汇总成功/失败数量，存在失败时以退出码 1 结束。
+#   - 所有写入先写临时文件、成功后再改名，避免留下半截补全文件。
+#
+# 工具升级后重新执行本脚本即可；之后 `rm ~/.cache/zsh/zcompdump`
+# （或等 compinit 自动重建）让新补全生效。
+# ==============================================================================
+
+DEST="${ZSH_COMPLETIONS_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/zsh/completions}"
+if ! mkdir -p "$DEST"; then
+  print -u2 "错误: 无法创建输出目录 $DEST"
+  exit 1
+fi
+
+typeset -i ok_count=0 fail_count=0 skip_count=0
+typeset -a failed_tools
+
+# --- 工具查找 -------------------------------------------------------------
+# 优先 mise which（丢弃 stderr 噪音），失败再用 command -v；都找不到返回 1。
+find_tool() {
+  local tool="$1" p=""
+  if (( $+commands[mise] )); then
+    p="$(mise which "$tool" 2>/dev/null)" && [[ -n "$p" ]] && { print -r -- "$p"; return 0 }
+  fi
+  p="$(command -v "$tool" 2>/dev/null)" && [[ -n "$p" ]] && { print -r -- "$p"; return 0 }
+  return 1
+}
+
+# --- 写入补全 -------------------------------------------------------------
+# compinit 只识别首行为 "#compdef <命令名>" 的文件；第一行不是就在前面补上。
+prepend_compdef() {
+  local tool="$1" tmp="$2"
+  if [[ "$(head -n 1 "$tmp")" == '#compdef '* ]]; then
+    return 0
+  fi
+  { print -r -- "#compdef ${tool}"; cat "$tmp"; } > "${tmp}.hdr" \
+    && mv -f "${tmp}.hdr" "$tmp"
+}
+
+# 运行工具的补全生成命令，stdout 经临时文件写入 $DEST/_<tool>
+# （stderr 丢弃: 生成命令的告警噪音不属于补全内容，成败以退出码与输出判据为准）
+save_from_cmd() {
+  local tool="$1" p="$2"
+  shift 2
+  local tmp
+  tmp="$(mktemp "$DEST/.${tool}.XXXXXX")" || return 1
+  if ! "$p" "$@" > "$tmp" 2>/dev/null; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if [[ ! -s "$tmp" ]] || ! prepend_compdef "$tool" "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  mv -f "$tmp" "$DEST/_${tool}" || { rm -f "$tmp"; return 1 }
+  return 0
+}
+
+# 复制安装包自带的补全文件（src 形如 completions/_zoxide）。
+# mise 布局里补全目录可能和可执行文件同级，也可能在 bin/ 的上一级，
+# 两种位置都找一遍；返回 2 表示没找到补全文件。
+save_from_copy() {
+  local tool="$1" src="$2" p="$3"
+  local dir="${p:A:h}" cand found="" tmp   # ${p:A} 先解析符号链接（latest 是软链）
+  for cand in "$dir/../${src}" "$dir/${src}"; do
+    if [[ -f "$cand" ]]; then
+      found="$cand"
+      break
+    fi
+  done
+  [[ -n "$found" ]] || return 2
+  tmp="$(mktemp "$DEST/.${tool}.XXXXXX")" || return 1
+  cp -f "$found" "$tmp" || { rm -f "$tmp"; return 1 }
+  prepend_compdef "$tool" "$tmp" || { rm -f "$tmp"; return 1 }
+  mv -f "$tmp" "$DEST/_${tool}" || { rm -f "$tmp"; return 1 }
+  return 0
+}
+
+# --- 各类工具的统一入口 ----------------------------------------------------
+
+# 生成类: find_tool 后用剩余参数调用工具生成补全
+install_generated() {
+  local tool="$1"
+  shift
+  local p
+  if ! p="$(find_tool "$tool")"; then
+    print "跳过 ${tool}: 未安装"
+    (( skip_count += 1 ))
+    return 0
+  fi
+  if save_from_cmd "$tool" "$p" "$@"; then
+    print "成功: ${tool} -> _${tool}"
+    (( ok_count += 1 ))
+  else
+    print -u2 "失败: ${tool} (命令: $p $*)"
+    failed_tools+=("$tool")
+    (( fail_count += 1 ))
+  fi
+  return 0
+}
+
+# 复制类: 复制安装包内自带的补全文件
+install_copied() {
+  local tool="$1" src="$2" p rc=0
+  if ! p="$(find_tool "$tool")"; then
+    print "跳过 ${tool}: 未安装"
+    (( skip_count += 1 ))
+    return 0
+  fi
+  save_from_copy "$tool" "$src" "$p" || rc=$?
+  if (( rc == 0 )); then
+    print "成功: ${tool} -> _${tool}"
+    (( ok_count += 1 ))
+  elif (( rc == 2 )); then
+    print -u2 "失败: ${tool} (安装包内未找到 ${src})"
+    failed_tools+=("$tool")
+    (( fail_count += 1 ))
+  else
+    print -u2 "失败: ${tool} (写入失败)"
+    failed_tools+=("$tool")
+    (( fail_count += 1 ))
+  fi
+  return 0
+}
+
+# --- fd ------------------------------------------------------------------
+# fd 10.x 起参数是 `fd --gen-completions <shell>`（README 所载；实测 10.5.2
+# 的 --help 未列出该参数）；更早版本是裸 `fd --gen-completions`。
+# 两种形式依次尝试，都不行就按「无补全生成参数」跳过。
+install_fd() {
+  local p
+  if ! p="$(find_tool fd)"; then
+    print "跳过 fd: 未安装"
+    (( skip_count += 1 ))
+    return 0
+  fi
+  if save_from_cmd fd "$p" --gen-completions zsh \
+    || save_from_cmd fd "$p" --gen-completions; then
+    print "成功: fd -> _fd"
+    (( ok_count += 1 ))
+    return 0
+  fi
+  print "跳过 fd: 无补全生成参数"
+  (( skip_count += 1 ))
+  return 0
+}
+
+# --- bat -----------------------------------------------------------------
+# 新版是 `bat --completion zsh`；旧版本参数是 `bat --generate zsh`。
+install_bat() {
+  local p
+  if ! p="$(find_tool bat)"; then
+    print "跳过 bat: 未安装"
+    (( skip_count += 1 ))
+    return 0
+  fi
+  if save_from_cmd bat "$p" --completion zsh \
+    || save_from_cmd bat "$p" --generate zsh; then
+    print "成功: bat -> _bat"
+    (( ok_count += 1 ))
+  else
+    print -u2 "失败: bat"
+    failed_tools+=("bat")
+    (( fail_count += 1 ))
+  fi
+  return 0
+}
+
+# --- pet -----------------------------------------------------------------
+# pet 无生成命令，补全随 Homebrew 安装；brew 不存在或 _pet 文件不存在则跳过。
+install_pet() {
+  local prefix src tmp
+  if ! (( $+commands[brew] )); then
+    print "跳过 pet: 未安装 (需要 brew)"
+    (( skip_count += 1 ))
+    return 0
+  fi
+  prefix="$(brew --prefix 2>/dev/null)" || prefix=""
+  src="$prefix/share/zsh/site-functions/_pet"
+  if [[ -z "$prefix" || ! -f "$src" ]]; then
+    print "跳过 pet: brew site-functions 中没有 _pet"
+    (( skip_count += 1 ))
+    return 0
+  fi
+  tmp="$(mktemp "$DEST/.pet.XXXXXX")" || return 0
+  if ! cp -f "$src" "$tmp" || ! prepend_compdef pet "$tmp" \
+    || ! mv -f "$tmp" "$DEST/_pet"; then
+    rm -f "$tmp"
+    print -u2 "失败: pet"
+    failed_tools+=("pet")
+    (( fail_count += 1 ))
+    return 0
+  fi
+  print "成功: pet -> _pet"
+  (( ok_count += 1 ))
+  return 0
+}
+
+# ============================================================================
+# 主流程: 逐个工具处理
+# ============================================================================
+
+print "输出目录: $DEST"
+
+# --- 命令生成类 ---
+install_generated atuin gen-completions --shell zsh
+install_generated rg --generate complete-zsh
+install_fd
+install_bat
+install_generated doggo completions zsh
+install_generated starship completions zsh
+install_generated mise completion zsh
+
+# --- mise 安装包自带类 ---
+install_copied zoxide completions/_zoxide
+install_copied sd completions/_sd
+install_copied hyperfine autocomplete/_hyperfine
+
+# --- 特殊类 ---
+# lsd: 上游没有提供 zsh 补全文件，也没有补全生成命令，暂不处理
+install_pet
+
+# --- 汇总 ---
+print ""
+print "完成: 成功 ${ok_count} 个，失败 ${fail_count} 个，跳过 ${skip_count} 个"
+if (( fail_count > 0 )); then
+  print -u2 "失败工具: ${(j:, :)failed_tools}"
+  exit 1
+fi
+exit 0

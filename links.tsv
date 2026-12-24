@@ -1,0 +1,14 @@
+# 链接清单：install.sh（macOS / Linux）与 install.ps1（Windows）都读取本文件，
+# 来决定建立哪些链接（脚本里不写死任何一条链接）。
+# 三列，列之间以 Tab 分隔：
+#   第 1 列  仓库内源路径（相对仓库根目录）
+#   第 2 列  目标路径（相对 $HOME）
+#   第 3 列  适用平台：逗号分隔的 darwin、linux、windows，或 all
+.zshenv	.zshenv	darwin,linux
+.config/zsh	.config/zsh	darwin,linux
+.config/git	.config/git	all
+.config/mise	.config/mise	all
+.config/powershell	.config/powershell	windows
+.config/starship.toml	.config/starship.toml	darwin,linux
+.config/ghostty	.config/ghostty	darwin
+.config/linearmouse	.config/linearmouse	darwin

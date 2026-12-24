@@ -16,10 +16,9 @@ pnpm = ['latest', '10']
 codex = "latest"
 # opencode = "latest"
 "npm:@earendil-works/pi-coding-agent" = "latest"
-actionlint = "latest"
+arbitre = "latest"
 air = "latest"
 vercel = "latest"
-swag = "latest"
 qdns = "latest"
 ffmpeg = "latest"
 fastfetch = "latest"
@@ -40,6 +39,8 @@ sd = "latest"
 lazygit = "latest"
 delta = "latest"
 hyperfine = "latest"
+# GitHub CLI，原来由 Homebrew 安装
+gh = "latest"
 
 "npm:serve" = "latest"
 "npm:npm-check-updates" = "latest"
@@ -48,7 +49,6 @@ hyperfine = "latest"
 "npm:@qoder-ai/qodercli" = "latest"
 # "npm:@qodercn-ai/qoderclicn" = "latest"
 # "npm:@moonshot-ai/kimi-code" = "latest"
-"npm:@konbakuyomu/smart-search" = "latest"
 "npm:@larksuite/cli" = "latest"
 "npm:@playwright/cli" = "latest"
 
@@ -60,5 +60,4 @@ idiomatic_version_file_enable_tools = []
 minimum_release_age = "0s"
 # minimum_release_age_excludes = ["npm:*"]
 fetch_remote_versions_cache = "1h"
-use_versions_host = false
 github.credential_command = "gh auth token"

@@ -1,0 +1,188 @@
+# ==============================================================================
+# CI —— 三层测试
+#
+# macOS 的 arm64 标签用 macos-15 而不是 macos-latest：项目目标是 Apple
+#   Silicon 的 macOS，选 macos-15（macOS 15 arm64）是因为它与维护者的机器
+#   同为 macOS 15、同为 arm64（macos-latest 目前是 macOS 26）。
+#
+# macOS 有两个任务：
+#   1. all-tiers (macos-15)：arm64 上跑完三层。arm64 runner 容量紧张，
+#      实测排队约 15 分钟仍没分到 runner 的任务会被平台取消，那不代表测试
+#      失败。static-and-link 与 install 原本在 macOS 上各排一个任务，定义
+#      完全相同，排不排得上只取决于当时的容量；2026-12-22 至 12-23 两天里，
+#      arm64 任务一共排队 14 次，9 次被容量取消、只排上 5 次。所以合并成
+#      一个：一次运行只排一个 arm64 任务，抢到 runner 就把三层都跑完。
+#   2. static-and-link (macos-15-intel)：Intel 的 macOS 15 上跑第 1、2 层，
+#      arm64 排不上时的保底（Intel 的 runner 通常排得上，2026-12-23 的 3 次
+#      排队里也有 1 次被容量取消）。不跑第 3 层：atuin 没有 darwin/amd64
+#      构建。Intel 镜像预装 PowerShell，PowerShell 相关的检查照常运行；没有
+#      预装 shellcheck，而 Homebrew 已不再支持 Intel 版 macOS（源码编译
+#      shellcheck 实测导致任务超时），所以取官方的预编译包；默认的 Node
+#      是 22，测试用工具缓存里的 Node 24。
+#
+#   两个 macOS 镜像（arm64 的 macos-15 与 Intel 的 macos-15-intel）都预装
+#   PowerShell，PowerShell 相关的检查在 macOS 上照常运行；
+#   tests/link-ps.test.mjs、tests/install-ps.test.mjs 与 tests/steps-ps.test.mjs
+#   （install.ps1 的 $PROFILE 接入、本机文件生成与各步骤函数单元测试）在
+#   没有 pwsh 的 runner 上自动跳过。
+#
+# 任务 1 static-and-link: 第 1 层静态检查 + 第 2 层隔离链接测试。
+#   ubuntu 需要补装 zsh（shellcheck 预装）；Windows 的 pwsh 与
+#   PSScriptAnalyzer 预装。Windows runner 上没有 zsh，zsh 侧的静态测试会
+#   整体跳过（zsh 一侧由 ubuntu 与 macOS 的 all-tiers 任务覆盖），无需补装。
+#
+# 任务 2 install: 第 3 层真实安装冒烟。
+#   ubuntu 跑 tests/install-scenario.sh，安装目标是一个临时 HOME，
+#   不会改动 runner 的真实 $HOME；需要联网（下载 mise / CLI 工具 / zinit
+#   插件）。
+#   Windows 跑 tests/install-scenario.ps1 -Full——全量模式会不带 -Home 地
+#   运行 install.ps1，改动当前用户真实的配置（$PROFILE、执行策略、PSFzf
+#   模块、字体和注册表），只适合一次性的 CI 虚拟机；runner 没有 winget 和
+#   Windows Terminal，安装脚本会以警告跳过对应步骤。字体包较大（下载加
+#   注册），所以超时放宽到 60 分钟。
+#
+# 任务 3 install-full-tools: Windows 上验证不带参数安装时的默认路径——
+#   -Full 全量模式 + DEV_CONFIG_TEST_TOOLS=all（见 tests/install-scenario.ps1），
+#   安装脚本不带 -Tools 地运行，安装 .config/mise/config.toml 里的全部工具。
+#   CI 日志里出现过 mise 安装 python 时「artifact attestation 校验失败」的
+#   报错（当时发生在测试的隔离环境里），需要在真实环境里确认。装全部工具
+#   耗时长，所以单独成任务、超时放宽到 120 分钟。
+#
+# ubuntu / macOS 的 runner 镜像预装 Node 24，Windows 预装 Node 与 PowerShell 7，
+# 无需 actions/setup-node。
+# actions/checkout 固定到完整的 commit SHA，行尾注释是对应的版本标签（arbitre
+#   的 unpinned-uses 规则要求这样，也防止标签被篡改）。升级时运行 arbitre update，
+#   或手动把 SHA 换成新版本标签指向的 commit。
+# ==============================================================================
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 同一引用上的新运行取消旧的进行中的运行
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # 第 1 层（静态检查）+ 第 2 层（隔离链接测试）：快速反馈，不联网安装
+  static-and-link:
+    name: static-and-link (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      # 脚本是 bash 语法，Windows runner 预装 Git Bash
+      - name: 安装前置工具（ubuntu 补 zsh）
+        if: runner.os == 'Linux'
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install -y zsh
+
+      - name: 运行第 1、2 层测试
+        run: node --test tests/static.test.mjs tests/link.test.mjs tests/link-ps.test.mjs tests/install-ps.test.mjs tests/steps-ps.test.mjs tests/profile-init.test.mjs
+
+  # 第 3 层：真实安装一遍并做冒烟断言（需要联网，较慢）
+  install:
+    name: install (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      # ubuntu：临时 HOME，不改动 runner 的真实 $HOME
+      - name: 真实安装并冒烟断言（临时 HOME）
+        if: runner.os == 'Linux'
+        run: bash tests/install-scenario.sh
+
+      # Windows：全量模式——改动的是一次性虚拟机的用户配置（$PROFILE、执行
+      # 策略、PSFzf 模块、字体与注册表）；字体包较大，耗时较长
+      - name: 真实安装并冒烟断言（全量模式，一次性虚拟机）
+        if: runner.os == 'Windows'
+        run: pwsh -NoProfile -File tests/install-scenario.ps1 -Full
+
+  # macOS：三层测试合在一个任务里（原因见文件头注释「macOS 任务合并」）。
+  # 抢到一个 arm64 runner 就跑完第 1、2、3 层。
+  macos:
+    name: all-tiers (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      # macOS 自带 zsh 与 Node，只缺 shellcheck
+      - name: 安装前置工具（macOS 补 shellcheck）
+        shell: bash
+        run: command -v shellcheck >/dev/null 2>&1 || brew install shellcheck
+
+      - name: 运行第 1、2 层测试
+        run: node --test tests/static.test.mjs tests/link.test.mjs tests/link-ps.test.mjs tests/install-ps.test.mjs tests/steps-ps.test.mjs tests/profile-init.test.mjs
+
+      # 第 3 层：真实安装，目标是临时 HOME，不改动 runner 的真实 $HOME；
+      # 需要联网（下载 mise / CLI 工具 / zinit 插件）
+      - name: 真实安装并冒烟断言（临时 HOME）
+        run: bash tests/install-scenario.sh
+
+  # macOS 的第 1、2 层在 Intel runner 上的保底：arm64 的 all-tiers 排不上时，
+  # 静态检查、链接测试和伪终端用例仍有 macOS 上的证据。不跑第 3 层（atuin
+  # 没有 darwin/amd64 构建）。Homebrew 已不支持 Intel 版 macOS，shellcheck 取
+  # 官方的预编译包（校验 SHA256）；Node 24 在 runner 的工具缓存里，默认在
+  # PATH 上的是 Node 22。
+  macos-intel:
+    name: static-and-link (macos-15-intel)
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: 安装前置工具（工具缓存里的 Node 24、shellcheck 预编译包）
+        shell: bash
+        run: |
+          shopt -s nullglob
+          node24=("${AGENT_TOOLSDIRECTORY:-$RUNNER_TOOL_CACHE}"/node/24.*/x64)
+          if [ "${#node24[@]}" -eq 0 ]; then
+            echo "工具缓存里没有 Node 24" >&2
+            exit 1
+          fi
+          echo "${node24[0]}/bin" >> "$GITHUB_PATH"
+          mkdir -p "$RUNNER_TEMP/shellcheck"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/shellcheck.tar.gz" \
+            https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.darwin.x86_64.tar.gz
+          actual="$(shasum -a 256 "$RUNNER_TEMP/shellcheck.tar.gz" | cut -d' ' -f1)"
+          if [ "$actual" != "5d7d970bb3b1f4bbc085bb832931732628969873df9e13678cd0204ab540fc65" ]; then
+            echo "shellcheck 预编译包校验失败: $actual" >&2
+            exit 1
+          fi
+          tar -xzf "$RUNNER_TEMP/shellcheck.tar.gz" -C "$RUNNER_TEMP/shellcheck" --strip-components=1
+          echo "$RUNNER_TEMP/shellcheck" >> "$GITHUB_PATH"
+
+      - name: 运行第 1、2 层测试
+        run: node --test tests/static.test.mjs tests/link.test.mjs tests/link-ps.test.mjs tests/install-ps.test.mjs tests/steps-ps.test.mjs tests/profile-init.test.mjs
+
+  # 不带 -Tools 的默认安装路径（全量工具集）：见文件头注释「任务 3」。
+  # 装 .config/mise/config.toml 里的全部工具，耗时长，单独成任务
+  install-full-tools:
+    name: install-full-tools (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      DEV_CONFIG_TEST_TOOLS: all
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: 真实安装全部 mise 工具并冒烟断言（全量模式，一次性虚拟机）
+        run: pwsh -NoProfile -File tests/install-scenario.ps1 -Full

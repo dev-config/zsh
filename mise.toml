@@ -1,0 +1,10 @@
+# 仓库自身的任务。CLI 工具的版本在 .config/mise/config.toml 里。
+# 首次使用先执行 mise trust。
+
+[tasks.test]
+description = "在 Docker 容器里跑本地测试（静态检查 + 链接测试），不碰宿主机"
+run = "tests/run.sh"
+
+[tasks."test:install"]
+description = "在 ubuntu、debian 容器里真实安装一遍并做冒烟断言（需要联网，较慢）"
+run = "tests/run.sh --install"

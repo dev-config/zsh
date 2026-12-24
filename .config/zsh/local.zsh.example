@@ -1,0 +1,23 @@
+# ~/.config/zsh/local.zsh.example
+# ===================================================================
+# 🧩 本机专属配置模板 (local.zsh)
+# ===================================================================
+# 使用方法: 复制为同目录的 local.zsh 后生效:
+#   cp local.zsh.example local.zsh
+# ▸ local.zsh 不入库，用于存放只和这台机器相关的设置。
+# ▸ 它在所有模块之后加载，所以可以覆盖前面的任何设置。
+# 下面全部是注释掉的示例，按需取消注释并修改。
+
+# --- 代理地址 (proxy_on 使用；代理软件和端口因机器而异) ---
+# export PROXY_HTTP="http://127.0.0.1:6152"
+# export PROXY_SOCKS="socks5://127.0.0.1:6153"
+# export NO_PROXY="localhost,127.0.0.1,::1,.local"
+
+# --- myip 查询 IPInfo.IO 时使用的 token ---
+# export IPINFO_TOKEN=""
+
+# --- 额外的 PATH ---
+# path=("$HOME/.opencode/bin" $path); export PATH
+
+# --- 由第三方安装程序追加进 PATH 的条目 (例如 JetBrains Toolbox 的 scripts 目录) ---
+# path=("$HOME/Library/Application Support/JetBrains/Toolbox/scripts" $path); export PATH

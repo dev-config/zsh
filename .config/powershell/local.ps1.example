@@ -1,0 +1,20 @@
+﻿# ~/.config/powershell/local.ps1.example
+# ===================================================================
+# 本机专属配置模板 (local.ps1)
+# ===================================================================
+# 使用方法: 复制为同目录的 local.ps1 后生效:
+#   Copy-Item local.ps1.example local.ps1
+# ▸ local.ps1 不入库，用于存放只和这台机器相关的设置。
+# ▸ 它在 profile.ps1 的所有模块之后最后加载，所以可以覆盖前面的任何设置。
+# 下面全部是注释掉的示例，按需取消注释并修改。
+
+# --- 代理地址 (proxy_on 使用；代理软件和端口因机器而异) ---
+# $env:PROXY_HTTP = 'http://127.0.0.1:6152'
+# $env:PROXY_SOCKS = 'socks5://127.0.0.1:6153'
+# $env:NO_PROXY = 'localhost,127.0.0.1,::1,.local'
+
+# --- myip 查询 IPInfo.IO 时使用的 token ---
+# $env:IPINFO_TOKEN = ''
+
+# --- 额外的 PATH ---
+# $env:PATH = (Join-Path $HOME '.opencode/bin') + [IO.Path]::PathSeparator + $env:PATH
