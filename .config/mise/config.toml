@@ -51,6 +51,7 @@ gh = "latest"
 # "npm:@moonshot-ai/kimi-code" = "latest"
 "npm:@larksuite/cli" = "latest"
 "npm:@playwright/cli" = "latest"
+"npm:@minimax-ai/code" = "latest"
 
 [tasks.claude]
 run = "mise exec node@lts -- claude"
